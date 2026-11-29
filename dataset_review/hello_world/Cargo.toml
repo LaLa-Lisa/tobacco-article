@@ -1,0 +1,9 @@
+[package]
+name = "hello_world"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Minimal GPUI hello-world window"
+
+[dependencies]
+gpui = "0.2"
