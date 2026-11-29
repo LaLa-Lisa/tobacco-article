@@ -14,6 +14,12 @@ dataset and lets you add prompt or reference-box methods.
 
 ![Detection variant dropdown](docs/variant-menu.png)
 
+- A toolbar above the feed chooses one method for the whole dataset: the
+  **СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ** dropdown plus **Применить**. Applying writes the
+  method to every photograph at once, refreshes the feed and switches the
+  per-card dropdowns to the same method, because that is what each card now
+  shows. The status line to the right of the button reports what was applied and
+  to how many photographs.
 - Photographs are stacked vertically, one card after another, in a naturally
   sorted continuous feed (2508 images from `data/tobacco_migrated/images` by
   default). The list is virtualised, so only the visible cards are laid out and
@@ -36,9 +42,16 @@ result overlay:
 
 | Method | Overlay |
 | --- | --- |
-| text prompt | SAM 3 text prompt masks, tinted green |
+| text prompt | SAM 3 text prompt masks, tinted orange |
 | reference box | SAM 3 masks encoded from the method's sample images and boxes |
-| `Исходная маска` | the migrated dataset's three-class mask: tobacco green, weed blue |
+| `Исходная маска` | the migrated dataset's three-class mask: tobacco orange, weed blue |
+
+Every retained tobacco instance is framed with an orange box and carries its
+detection confidence as a label above the box, `Confidence level: X%`. A box
+close to the top edge keeps its label inside the photograph, and neighbouring
+labels are lifted so they do not cover each other. The dataset baseline has no
+detector score, so its boxes are labelled `Исходная маска` instead of a
+percentage.
 
 The badge in the top-left corner reports the applied method, the number of
 retained tobacco instances and the best SAM 3 score. A method that finds nothing
@@ -49,10 +62,11 @@ with a status badge and the note **показано исходное фото**.
 SAM 3 runs in a separate Python process (`.venv` in the repository root). The
 checkpoint is loaded once and reused; inference is serialised on the GPU, so one
 visible card at a time occupies the worker. Every result is cached under
-`state/masks/<key>.png`, with a small JSON side-car for the instance count. The
-cache key covers the method signature (prompt or sample boxes), confidence and
-checkpoint identity, so editing a method automatically requests a new result.
-Cached overlays are reused immediately after a restart.
+`state/masks/<key>.png`, with a JSON side-car for the instance count, image size
+and instance boxes. The cache key covers the method signature (prompt or sample
+boxes), confidence, checkpoint identity and an overlay render version, so editing
+a method automatically requests a new result and a change to the overlay look
+never reuses an old PNG. Cached overlays are reused immediately after a restart.
 
 The first request after launch loads the 3.4 GB `sam3.pt` checkpoint and can take
 tens of seconds. Progress and Python tracebacks are written to
@@ -195,13 +209,20 @@ Each cached result also gets a side-car:
 
 ```json
 {
-  "instances": 4,
-  "score": 0.953125
+  "instances": 2,
+  "score": 0.953125,
+  "image_size": [480, 352],
+  "boxes": [
+    { "box_xywh": [0.37916666, 0.72727275, 0.28541666, 0.27272728], "score": 0.953125 },
+    { "box_xywh": [0.6666667, 0.67897725, 0.33333334, 0.32102272], "score": 0.91796875 }
+  ]
 }
 ```
 
-`null` instances mean the overlay is the dataset baseline rather than a SAM 3
-result. Delete `state/masks` to force every method to be recomputed.
+`box_xywh` is normalized like the reference-box samples. `score` is `null` for
+boxes taken from the dataset mask, and `instances` is `null` only for a baseline
+overlay that had no components. Delete `state/masks` to force every method to be
+recomputed.
 
 ## Build and run
 
@@ -253,8 +274,9 @@ dataset_review/
 
 `dataset.rs` and `results.rs` are UI-independent and covered by unit tests for
 natural ordering, image filtering, state round-trips, verdict clearing, method
-seeding, legacy YOLO migration, reference-box persistence, result-key
-stability, metadata round-trips and original-mask overlays.
+seeding, legacy YOLO migration, reference-box persistence, result-key stability,
+metadata round-trips, applying one variant to every photo, worker responses with
+instance boxes, and original-mask overlays with component boxes.
 
 ## Verified here
 
@@ -262,18 +284,21 @@ stability, metadata round-trips and original-mask overlays.
 | --- | --- |
 | `cargo build --offline` | OK |
 | `cargo build --release --offline` | OK |
-| `cargo test --offline` | 14 tests pass |
+| `cargo test --offline` | 17 tests pass |
 | `cargo clippy --offline --all-targets` | no warnings from the app |
 | Feed renders 2508 photos, wheel scrolling and lazy image loading | OK |
 | Scrollbar thumb follows the feed; track click and drag scroll the list | OK |
 | Dropdown opens over a card and outside click closes it | OK |
 | Variant and verdict changes appear in `state/reviews.json` | OK |
+| **Применить** writes the method to every photograph and keeps verdicts | OK (`variant_applies_to_every_photo_and_keeps_verdicts`) |
+| Detected tobacco is tinted orange and framed by boxes with `Confidence level: X%` | OK |
 | Methods are seeded in `state/methods.json` and new methods persist | OK |
 | New methods appear in the page-1 dropdown | OK |
 | Reference-box editor selects images, draws a box, and persists normalized coordinates | OK |
 | Verdicts are mutually exclusive and can be cleared | OK |
 | Second page reads the pseudo-label run config | OK |
 | Reference-box method runs SAM 3 and draws a 4-instance overlay (best score 0.95) | OK |
+| Real SAM 3 run returns one box and score per instance in the side-car | OK |
 | Text-prompt method runs SAM 3 and reports zero retained masks at confidence 0.70 on `image_000001.png` | OK |
 | Cached overlays are reused after a restart | OK |
 | Worker failure is shown on the card and logged with a traceback | OK |
@@ -290,6 +315,12 @@ explicit origin.
 - SAM 3 results are review material, not ground truth. The text prompt can
   legitimately return no masks at the run confidence; the app displays that
   result explicitly instead of substituting another mask.
+- `Confidence level: X%` is the SAM 3 score of that one instance, not a
+  calibrated probability. Boxes of the dataset mask have no detector score and
+  are labelled `Исходная маска`.
+- The overlay render version is part of the cache key. Changing the mask colour
+  or the drawn annotations therefore leaves the previous PNGs unused under
+  `state/masks`; they can be deleted to reclaim space.
 - Inference is serialised through one Python process. Running several cards at
   once would compete for the same GPU, so the feed starts the next visible
   request only after the previous one finishes.

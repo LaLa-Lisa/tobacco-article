@@ -675,6 +675,21 @@ impl ReviewStore {
         entry.variant = variant.to_string();
     }
 
+    /// Point every listed photograph at `variant`, keeping their verdicts, and
+    /// report how many were written. Used by the page-1 "apply to all" button.
+    pub fn set_variant_for_all<'a>(
+        &mut self,
+        names: impl Iterator<Item = &'a str>,
+        variant: &str,
+    ) -> usize {
+        let mut updated = 0;
+        for name in names {
+            self.set_variant(name, variant);
+            updated += 1;
+        }
+        updated
+    }
+
     pub fn set_verdict(&mut self, name: &str, verdict: Verdict, default_variant: &str) {
         let entry = self
             .images
@@ -1003,5 +1018,23 @@ mod tests {
         assert_eq!(loaded.variant_for("image.png", "text"), "original");
 
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn variant_applies_to_every_photo_and_keeps_verdicts() {
+        let mut store = ReviewStore::new("test");
+        store.set_verdict("image_000001.png", Verdict::Good, "original");
+        store.set_verdict("image_000002.png", Verdict::Bad, "original");
+
+        let names = ["image_000001.png", "image_000002.png", "image_000003.png"];
+        let updated = store.set_variant_for_all(names.iter().copied(), "reference_box");
+
+        assert_eq!(updated, 3);
+        for name in names {
+            assert_eq!(store.variant_for(name, "original"), "reference_box");
+        }
+        assert_eq!(store.verdict_for("image_000001.png"), Verdict::Good);
+        assert_eq!(store.verdict_for("image_000002.png"), Verdict::Bad);
+        assert_eq!(store.verdict_for("image_000003.png"), Verdict::None);
     }
 }

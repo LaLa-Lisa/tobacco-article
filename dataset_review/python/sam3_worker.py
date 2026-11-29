@@ -24,10 +24,10 @@ sys.stdout = sys.stderr
 import numpy as np
 from PIL import Image, ImageFilter
 
-TOBACCO_COLOR = np.array([61.0, 220.0, 132.0], dtype=np.float32)
-BOUNDARY_COLOR = np.array([198.0, 255.0, 150.0], dtype=np.float32)
-TOBACCO_ALPHA = 0.42
-BOUNDARY_ALPHA = 0.9
+TOBACCO_COLOR = np.array([255.0, 121.0, 18.0], dtype=np.float32)
+BOUNDARY_COLOR = np.array([255.0, 209.0, 92.0], dtype=np.float32)
+TOBACCO_ALPHA = 0.52
+BOUNDARY_ALPHA = 0.95
 REFERENCE_CACHE_SIZE = 8
 
 
@@ -230,6 +230,18 @@ def tobacco_instances(output: dict, shape: tuple[int, int], threshold: float):
     return instances
 
 
+def instance_box(mask: np.ndarray) -> list[float]:
+    """Normalized x, y, width and height of one retained mask."""
+    ys, xs = np.nonzero(mask)
+    height, width = mask.shape
+    return [
+        float(xs.min()) / width,
+        float(ys.min()) / height,
+        float(xs.max() - xs.min() + 1) / width,
+        float(ys.max() - ys.min() + 1) / height,
+    ]
+
+
 def write_overlay(image: Image.Image, instances, output_path: Path) -> float:
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     shape = rgb.shape[:2]
@@ -270,6 +282,12 @@ def handle(request: dict) -> dict:
         "instances": len(ordered),
         "score": best,
         "mask_fraction": fraction,
+        "width": int(image.width),
+        "height": int(image.height),
+        "boxes": [
+            {"box_xywh": instance_box(mask), "score": score}
+            for score, mask in ordered
+        ],
     }
 
 

@@ -22,6 +22,15 @@ use crate::dataset::{DetectionMethod, MethodKind};
 
 pub const DEFAULT_CONFIDENCE: f64 = 0.7;
 
+/// Version of the overlay look itself. Bump it whenever mask colours or baked
+/// annotations change so old PNGs are never reused with the previous style.
+pub const OVERLAY_RENDER_VERSION: u32 = 2;
+
+/// How much of the image one tobacco component must cover to get a box.
+const MIN_COMPONENT_FRACTION: f64 = 0.001;
+/// Upper bound on boxes drawn for a dataset mask.
+const MAX_ORIGINAL_BOXES: usize = 8;
+
 /// Directory with cached result overlays.
 pub fn default_masks_dir() -> PathBuf {
     if let Some(value) = setting("--masks", "DATASET_REVIEW_MASKS") {
@@ -117,7 +126,13 @@ pub fn method_signature(
     }
     parts.push(format!("confidence={confidence:.4}"));
     parts.push(format!("checkpoint={checkpoint_stamp}"));
+    parts.push(format!("render={OVERLAY_RENDER_VERSION}"));
     parts.join("|")
+}
+
+/// Signature of the dataset baseline overlay, which has no detection method.
+pub fn original_signature(dataset_key: &str) -> String {
+    format!("original|dataset={dataset_key}|render={OVERLAY_RENDER_VERSION}")
 }
 
 /// Stable cache key for one image and one method signature.
@@ -150,13 +165,27 @@ fn setting(flag: &str, environment: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// Metadata stored next to an overlay so counts survive a restart.
+/// One detected tobacco instance: a normalized box and the detector score that
+/// produced it. Dataset-mask components have no score.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct InstanceBox {
+    #[serde(default)]
+    pub box_xywh: [f32; 4],
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+/// Metadata stored next to an overlay so counts and boxes survive a restart.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ResultMetadata {
     #[serde(default)]
     pub instances: Option<usize>,
     #[serde(default)]
     pub score: Option<f64>,
+    #[serde(default)]
+    pub image_size: Option<[u32; 2]>,
+    #[serde(default)]
+    pub boxes: Vec<InstanceBox>,
 }
 
 pub fn read_metadata(masks_dir: &Path, key: &str) -> Option<ResultMetadata> {
@@ -185,14 +214,23 @@ pub fn semantic_mask_path(dataset_dir: &Path, image_name: &str) -> Option<PathBu
     path.is_file().then_some(path)
 }
 
+/// Result of painting the dataset mask: its size and one box per tobacco blob.
+#[derive(Clone, Debug, Default)]
+pub struct OriginalOverlay {
+    pub image_size: [u32; 2],
+    pub boxes: Vec<InstanceBox>,
+}
+
 /// Paint the dataset's three-class mask over a photograph.
 ///
-/// Class 1 is tobacco, class 2 is weed; the background stays untouched.
+/// Class 1 is tobacco, class 2 is weed; the background stays untouched. The
+/// tobacco colour is the same orange as the SAM 3 overlay, and every tobacco
+/// component gets a bounding box so both kinds of result are comparable.
 pub fn write_original_overlay(
     image_path: &Path,
     mask_path: &Path,
     output_path: &Path,
-) -> Result<(), String> {
+) -> Result<OriginalOverlay, String> {
     let image = image::open(image_path)
         .map_err(|error| format!("Не удалось открыть {}: {error}", image_path.display()))?
         .to_rgb8();
@@ -211,8 +249,8 @@ pub fn write_original_overlay(
     for (x, y, pixel) in image.enumerate_pixels() {
         let class = mask.get_pixel(x, y)[0];
         let (color, alpha) = match class {
-            1 => ([61.0, 220.0, 132.0], 0.38),
-            2 => ([96.0, 140.0, 255.0], 0.22),
+            1 => ([255.0, 128.0, 26.0], 0.5),
+            2 => ([72.0, 122.0, 255.0], 0.28),
             _ => ([0.0, 0.0, 0.0], 0.0),
         };
         let rgb = if alpha > 0.0 {
@@ -229,7 +267,86 @@ pub fn write_original_overlay(
     }
     overlay
         .save(output_path)
-        .map_err(|error| format!("Не удалось записать {}: {error}", output_path.display()))
+        .map_err(|error| format!("Не удалось записать {}: {error}", output_path.display()))?;
+
+    Ok(OriginalOverlay {
+        image_size: [image.width(), image.height()],
+        boxes: tobacco_boxes(&mask),
+    })
+}
+
+/// Bounding boxes of the tobacco components of a dataset mask.
+///
+/// Components are 4-connected, sorted by area and truncated so a fragmented
+/// mask cannot bury the photograph under a wall of boxes.
+pub fn tobacco_boxes(mask: &image::GrayImage) -> Vec<InstanceBox> {
+    let (width, height) = mask.dimensions();
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let stride = width as usize;
+    let total = stride * height as usize;
+    let min_area = ((total as f64 * MIN_COMPONENT_FRACTION).round() as usize).max(64);
+    let mut visited = vec![false; total];
+    let mut found: Vec<(usize, [u32; 4])> = Vec::new();
+
+    for start_y in 0..height {
+        for start_x in 0..width {
+            let start = start_y as usize * stride + start_x as usize;
+            if visited[start] || mask.get_pixel(start_x, start_y)[0] != 1 {
+                continue;
+            }
+            let mut stack = vec![(start_x, start_y)];
+            visited[start] = true;
+            let (mut min_x, mut max_x) = (start_x, start_x);
+            let (mut min_y, mut max_y) = (start_y, start_y);
+            let mut area = 0_usize;
+            while let Some((x, y)) = stack.pop() {
+                area += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                let mut push = |nx: u32, ny: u32, stack: &mut Vec<(u32, u32)>| {
+                    let index = ny as usize * stride + nx as usize;
+                    if !visited[index] && mask.get_pixel(nx, ny)[0] == 1 {
+                        visited[index] = true;
+                        stack.push((nx, ny));
+                    }
+                };
+                if x > 0 {
+                    push(x - 1, y, &mut stack);
+                }
+                if x + 1 < width {
+                    push(x + 1, y, &mut stack);
+                }
+                if y > 0 {
+                    push(x, y - 1, &mut stack);
+                }
+                if y + 1 < height {
+                    push(x, y + 1, &mut stack);
+                }
+            }
+            if area >= min_area {
+                found.push((area, [min_x, min_y, max_x - min_x + 1, max_y - min_y + 1]));
+            }
+        }
+    }
+
+    found.sort_by_key(|item| std::cmp::Reverse(item.0));
+    found.truncate(MAX_ORIGINAL_BOXES);
+    found
+        .into_iter()
+        .map(|(_, [x, y, box_width, box_height])| InstanceBox {
+            box_xywh: [
+                x as f32 / width as f32,
+                y as f32 / height as f32,
+                box_width as f32 / width as f32,
+                box_height as f32 / height as f32,
+            ],
+            score: None,
+        })
+        .collect()
 }
 
 fn blend(pixel: [u8; 3], color: [f32; 3], alpha: f32) -> [u8; 3] {
@@ -255,6 +372,8 @@ pub struct WorkerResponse {
     pub output: Option<PathBuf>,
     pub instances: Option<usize>,
     pub score: Option<f64>,
+    pub image_size: Option<[u32; 2]>,
+    pub boxes: Vec<InstanceBox>,
     pub error: Option<String>,
 }
 
@@ -415,11 +534,42 @@ fn worker_response(value: Value) -> WorkerResponse {
             .and_then(Value::as_u64)
             .map(|count| count as usize),
         score: value.get("score").and_then(Value::as_f64),
+        image_size: match (
+            value.get("width").and_then(Value::as_u64),
+            value.get("height").and_then(Value::as_u64),
+        ) {
+            (Some(width), Some(height)) => Some([width as u32, height as u32]),
+            _ => None,
+        },
+        boxes: value
+            .get("boxes")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(instance_box).collect())
+            .unwrap_or_default(),
         error: value
             .get("error")
             .and_then(Value::as_str)
             .map(str::to_owned),
     }
+}
+
+fn instance_box(value: &Value) -> Option<InstanceBox> {
+    let array = value.get("box_xywh")?.as_array()?;
+    if array.len() != 4 {
+        return None;
+    }
+    let mut box_xywh = [0.0_f32; 4];
+    for (slot, item) in box_xywh.iter_mut().zip(array) {
+        let number = item.as_f64()?;
+        if !number.is_finite() {
+            return None;
+        }
+        *slot = number as f32;
+    }
+    Some(InstanceBox {
+        box_xywh,
+        score: value.get("score").and_then(Value::as_f64),
+    })
 }
 
 fn worker_failure(message: &str, log_path: &Path) -> WorkerResponse {
@@ -434,6 +584,8 @@ fn worker_failure(message: &str, log_path: &Path) -> WorkerResponse {
         output: None,
         instances: None,
         score: None,
+        image_size: None,
+        boxes: Vec::new(),
         error: Some(error),
     }
 }
@@ -535,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn original_overlay_tints_tobacco_and_weed() {
+    fn original_overlay_tints_tobacco_orange_and_weed_blue() {
         let dir = temp_dir("overlay");
         let image_path = dir.join("image.png");
         let mask_path = dir.join("mask.png");
@@ -546,14 +698,39 @@ mod tests {
         let mask = image::GrayImage::from_raw(2, 1, vec![1, 2]).unwrap();
         mask.save(&mask_path).unwrap();
 
-        write_original_overlay(&image_path, &mask_path, &output_path).unwrap();
-        let overlay = image::open(&output_path).unwrap().to_rgb8();
-        let tobacco = overlay.get_pixel(0, 0).0;
-        let weed = overlay.get_pixel(1, 0).0;
-        assert!(tobacco[1] > tobacco[0], "tobacco is tinted green");
+        let overlay = write_original_overlay(&image_path, &mask_path, &output_path).unwrap();
+        assert_eq!(overlay.image_size, [2, 1]);
+        let tinted = image::open(&output_path).unwrap().to_rgb8();
+        let tobacco = tinted.get_pixel(0, 0).0;
+        let weed = tinted.get_pixel(1, 0).0;
+        assert!(
+            tobacco[0] > tobacco[1] && tobacco[1] > tobacco[2],
+            "tobacco is tinted orange"
+        );
         assert!(weed[2] > weed[0], "weed is tinted blue");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tobacco_boxes_follow_components_and_skip_specks() {
+        let mut mask = image::GrayImage::from_pixel(40, 20, image::Luma([0]));
+        // An 8x8 tobacco blob at (4, 6) plus a single stray pixel.
+        for y in 6..14 {
+            for x in 4..12 {
+                mask.put_pixel(x, y, image::Luma([1]));
+            }
+        }
+        mask.put_pixel(30, 2, image::Luma([1]));
+
+        let boxes = tobacco_boxes(&mask);
+        assert_eq!(boxes.len(), 1, "the 1-pixel speck is below the threshold");
+        let [x, y, width, height] = boxes[0].box_xywh;
+        assert!((x - 0.1).abs() < 1e-6);
+        assert!((y - 0.3).abs() < 1e-6);
+        assert!((width - 0.2).abs() < 1e-6);
+        assert!((height - 0.4).abs() < 1e-6);
+        assert_eq!(boxes[0].score, None);
     }
 
     #[test]
@@ -562,11 +739,43 @@ mod tests {
         let metadata = ResultMetadata {
             instances: Some(3),
             score: Some(0.91),
+            image_size: Some([480, 352]),
+            boxes: vec![InstanceBox {
+                box_xywh: [0.25, 0.5, 0.1, 0.2],
+                score: Some(0.91),
+            }],
         };
         write_metadata(&dir, "abc", &metadata).unwrap();
         let loaded = read_metadata(&dir, "abc").unwrap();
         assert_eq!(loaded.instances, Some(3));
         assert_eq!(loaded.score, Some(0.91));
+        assert_eq!(loaded.image_size, Some([480, 352]));
+        assert_eq!(loaded.boxes.len(), 1);
+        assert_eq!(loaded.boxes[0].box_xywh, [0.25, 0.5, 0.1, 0.2]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_response_reads_boxes_and_image_size() {
+        let value: Value = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "instances": 2,
+                "score": 0.95,
+                "width": 480,
+                "height": 352,
+                "boxes": [
+                    {"box_xywh": [0.1, 0.2, 0.3, 0.4], "score": 0.95},
+                    {"box_xywh": [0.5, 0.1, 0.2, 0.2]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let response = worker_response(value);
+        assert_eq!(response.image_size, Some([480, 352]));
+        assert_eq!(response.boxes.len(), 2);
+        assert_eq!(response.boxes[0].box_xywh, [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(response.boxes[0].score, Some(0.95));
+        assert_eq!(response.boxes[1].score, None);
     }
 }

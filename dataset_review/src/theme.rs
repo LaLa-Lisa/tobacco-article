@@ -13,6 +13,8 @@ pub const MUTED: u32 = 0x8d94a0;
 pub const FAINT: u32 = 0x626a76;
 pub const ACCENT: u32 = 0x72c279;
 pub const ACCENT_DARK: u32 = 0x1f3322;
+/// Orange used for detected tobacco: mask tint, boxes and confidences.
+pub const HIGHLIGHT: u32 = 0xff8a1e;
 pub const GOOD: u32 = 0x5cc07d;
 pub const GOOD_DARK: u32 = 0x173322;
 pub const BAD: u32 = 0xdd6b73;

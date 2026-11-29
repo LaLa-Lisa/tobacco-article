@@ -28,7 +28,7 @@ use crate::dataset::{
     self, Counts, DetectionMethod, ImageItem, MethodKind, MethodStore, ReferenceSample,
     ReviewStore, RunConditions, Verdict,
 };
-use crate::results::{self, ResultMetadata, Sam3Worker, WorkerResponse};
+use crate::results::{self, InstanceBox, ResultMetadata, Sam3Worker, WorkerResponse};
 use crate::theme;
 
 const FEED_WIDTH: f32 = 960.0;
@@ -36,11 +36,20 @@ const SCROLLBAR_WIDTH: f32 = 10.0;
 const SCROLLBAR_GAP: f32 = 10.0;
 const ROW_HEIGHT: f32 = 372.0;
 const CARD_HEIGHT: f32 = 356.0;
+const CARD_BORDER: f32 = 1.0;
+const META_PANEL_WIDTH: f32 = 310.0;
+/// Photo area of one card: the card interior left after the meta panel. The
+/// overlay boxes are positioned from this fixed geometry, so it must match the
+/// layout above exactly.
+const PHOTO_WIDTH: f32 = FEED_WIDTH - 2.0 * CARD_BORDER - META_PANEL_WIDTH;
+const PHOTO_HEIGHT: f32 = CARD_HEIGHT - 2.0 * CARD_BORDER;
 const IMAGE_CACHE_SIZE: usize = 24;
 const METHODS_CACHE_SIZE: usize = 32;
 const PREVIEW_WIDTH: f32 = 600.0;
 const PREVIEW_HEIGHT: f32 = 400.0;
 const PICKER_ROW_HEIGHT: f32 = 54.0;
+/// Height reserved above a detection box for its confidence label.
+const BOX_LABEL_HEIGHT: f32 = 19.0;
 /// SAM 3 is serial on one GPU, so only one visible card may occupy the worker.
 const MAX_INFLIGHT: usize = 1;
 
@@ -52,9 +61,17 @@ enum Page {
     Conditions,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectTarget {
+    /// The method dropdown of one card.
+    Row(usize),
+    /// The method dropdown that applies to every photograph.
+    Global,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OpenSelect {
-    image_index: usize,
+    target: SelectTarget,
     position: Point<gpui::Pixels>,
 }
 
@@ -88,6 +105,8 @@ enum ResultState {
         path: PathBuf,
         instances: Option<usize>,
         score: Option<f64>,
+        image_size: Option<[u32; 2]>,
+        boxes: Vec<InstanceBox>,
     },
     Error {
         message: String,
@@ -128,6 +147,10 @@ pub struct ReviewApp {
     default_variant: String,
     page: Page,
     open_select: Option<OpenSelect>,
+    /// Method picked in the page-1 toolbar; **Применить** writes it to every
+    /// photograph. It is independent from the per-card dropdowns.
+    global_variant: String,
+    applied_global: Option<(String, usize)>,
     scroll_handle: UniformListScrollHandle,
     scrollbar_drag: Option<ScrollbarDrag>,
     scrollbar_rect: Rc<Cell<Rect>>,
@@ -173,6 +196,12 @@ impl ReviewApp {
         let dataset_key = dataset_dir.display().to_string();
         let store = ReviewStore::load(&state_path, &dataset_key);
         let default_variant = dataset::default_variant_id();
+        // The toolbar starts on the method of the first card, so pressing
+        // "Применить" right away does not switch the feed to a random method.
+        let global_variant = match images.first() {
+            Some(item) => store.variant_for(&item.name, &default_variant),
+            None => default_variant.clone(),
+        };
         let conditions = RunConditions::load();
         let methods_path = dataset::default_methods_path();
         let methods = MethodStore::load(&methods_path, &conditions);
@@ -197,6 +226,8 @@ impl ReviewApp {
             default_variant,
             page: Page::Review,
             open_select: None,
+            global_variant,
+            applied_global: None,
             scroll_handle: UniformListScrollHandle::new(),
             scrollbar_drag: None,
             scrollbar_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
@@ -297,22 +328,19 @@ impl ReviewApp {
 
     fn open_variant_menu(
         &mut self,
-        image_index: usize,
+        target: SelectTarget,
         position: Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
         let already_open = self
             .open_select
             .as_ref()
-            .is_some_and(|open| open.image_index == image_index);
+            .is_some_and(|open| open.target == target);
 
         self.open_select = if already_open {
             None
         } else {
-            Some(OpenSelect {
-                image_index,
-                position,
-            })
+            Some(OpenSelect { target, position })
         };
         cx.notify();
     }
@@ -330,6 +358,48 @@ impl ReviewApp {
                 self.worker_error = None;
             }
         }
+        self.open_select = None;
+        cx.notify();
+    }
+
+    /// Pick the method shown in the page-1 toolbar. Nothing changes on the
+    /// photographs until **Применить** is pressed.
+    fn choose_global_variant(&mut self, variant_id: String, cx: &mut Context<Self>) {
+        self.global_variant = variant_id;
+        self.open_select = None;
+        cx.notify();
+    }
+
+    /// Write the toolbar method into every photograph and refresh the feed.
+    ///
+    /// Each card reads its method from the review store, so the per-card
+    /// dropdowns switch to the applied method as well and the photos request
+    /// its result (cached overlays appear immediately).
+    fn apply_global_variant(&mut self, cx: &mut Context<Self>) {
+        let variant_id = self.global_variant.clone();
+        if self.images.is_empty() {
+            self.open_select = None;
+            return;
+        }
+        let names: Vec<String> = self.images.iter().map(|item| item.name.clone()).collect();
+        let updated = self.store.set_variant_for_all(
+            names.iter().map(std::string::String::as_str),
+            &variant_id,
+        );
+        self.persist();
+
+        for name in &names {
+            let key = self.result_key_for(name, &variant_id);
+            if matches!(self.results.get(&key), Some(ResultState::Error { .. })) {
+                self.results.remove(&key);
+            }
+        }
+        if self.worker_error.is_some() && self.worker.is_none() {
+            self.worker_error = None;
+        }
+
+        let (label, _) = self.method_label(&variant_id);
+        self.applied_global = Some((label, updated));
         self.open_select = None;
         cx.notify();
     }
@@ -354,7 +424,7 @@ impl ReviewApp {
 
     fn result_key_for(&self, image_name: &str, variant: &str) -> String {
         if variant == "original" {
-            let signature = format!("original|dataset={}", self.dataset_key);
+            let signature = results::original_signature(&self.dataset_key);
             return results::result_key(&signature, image_name);
         }
         let signature = match self.methods.method(variant) {
@@ -381,11 +451,13 @@ impl ReviewApp {
 
         let output = results::overlay_path(&self.masks_dir, &key);
         if output.is_file() {
-            let metadata = results::read_metadata(&self.masks_dir, &key);
+            let metadata = results::read_metadata(&self.masks_dir, &key).unwrap_or_default();
             let state = ResultState::Ready {
                 path: output,
-                instances: metadata.as_ref().and_then(|metadata| metadata.instances),
-                score: metadata.as_ref().and_then(|metadata| metadata.score),
+                instances: metadata.instances,
+                score: metadata.score,
+                image_size: metadata.image_size,
+                boxes: metadata.boxes,
             };
             self.results.insert(key, state.clone());
             return state;
@@ -464,19 +536,20 @@ impl ReviewApp {
         let image_path = self.dataset_dir.join(image_name);
         let output = results::overlay_path(&self.masks_dir, key);
         match results::write_original_overlay(&image_path, &mask_path, &output) {
-            Ok(()) => {
-                let _ = results::write_metadata(
-                    &self.masks_dir,
-                    key,
-                    &ResultMetadata {
-                        instances: None,
-                        score: None,
-                    },
-                );
+            Ok(overlay) => {
+                let metadata = ResultMetadata {
+                    instances: Some(overlay.boxes.len()),
+                    score: None,
+                    image_size: Some(overlay.image_size),
+                    boxes: overlay.boxes.clone(),
+                };
+                let _ = results::write_metadata(&self.masks_dir, key, &metadata);
                 ResultState::Ready {
                     path: output,
-                    instances: None,
-                    score: None,
+                    instances: metadata.instances,
+                    score: metadata.score,
+                    image_size: metadata.image_size,
+                    boxes: overlay.boxes,
                 }
             }
             Err(error) => ResultState::Error { message: error },
@@ -560,12 +633,16 @@ impl ReviewApp {
                     let metadata = ResultMetadata {
                         instances: response.instances,
                         score: response.score,
+                        image_size: response.image_size,
+                        boxes: response.boxes.clone(),
                     };
                     let _ = results::write_metadata(&self.masks_dir, &key, &metadata);
                     ResultState::Ready {
                         path,
                         instances: response.instances,
                         score: response.score,
+                        image_size: response.image_size,
+                        boxes: response.boxes,
                     }
                 } else {
                     ResultState::Error {
@@ -1253,42 +1330,52 @@ impl ReviewApp {
             });
 
             let scrollbar = self.render_scrollbar(cx);
+            let toolbar = self.render_global_toolbar(cx);
 
             return div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .child(toolbar)
                 .child(
                     div()
-                        .w_full()
-                        .max_w(px(FEED_WIDTH + SCROLLBAR_WIDTH + SCROLLBAR_GAP))
-                        .h_full()
+                        .flex_1()
                         .min_h_0()
+                        .w_full()
                         .flex()
                         .justify_center()
                         .child(
-                            div().w(px(FEED_WIDTH)).h_full().min_h_0().child(
-                                image_cache(simple_lru_cache(
-                                    "review-image-cache",
-                                    IMAGE_CACHE_SIZE,
-                                ))
-                                .size_full()
-                                .child(
-                                    uniform_list("review-list", count, processor)
-                                        .size_full()
-                                        .track_scroll(self.scroll_handle.clone()),
-                                ),
-                            ),
-                        )
-                        .child(
                             div()
-                                .w(px(SCROLLBAR_WIDTH))
-                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(FEED_WIDTH + SCROLLBAR_WIDTH + SCROLLBAR_GAP))
                                 .h_full()
-                                .ml(px(SCROLLBAR_GAP))
-                                .child(scrollbar),
+                                .min_h_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div().w(px(FEED_WIDTH)).h_full().min_h_0().child(
+                                        image_cache(simple_lru_cache(
+                                            "review-image-cache",
+                                            IMAGE_CACHE_SIZE,
+                                        ))
+                                        .size_full()
+                                        .child(
+                                            uniform_list("review-list", count, processor)
+                                                .size_full()
+                                                .track_scroll(self.scroll_handle.clone()),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(SCROLLBAR_WIDTH))
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .ml(px(SCROLLBAR_GAP))
+                                        .child(scrollbar),
+                                ),
                         ),
                 );
         };
@@ -1301,6 +1388,123 @@ impl ReviewApp {
             .items_center()
             .justify_center()
             .child(self.render_error(&error))
+    }
+
+    /// Toolbar above the feed: one method for every photograph and the button
+    /// that applies it. The per-card dropdowns stay independent.
+    fn render_global_toolbar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let (title, hint) = self.method_label(&self.global_variant);
+        let applied = self.applied_global.as_ref();
+        let status = match applied {
+            Some((label, count)) => format!("Применено: {label} · {count} фото"),
+            None => "Выберите метод и примените его ко всем фотографиям".to_string(),
+        };
+        let status_color = if applied.is_some() {
+            theme::ACCENT
+        } else {
+            theme::FAINT
+        };
+
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px(px(24.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(section_label("СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::FAINT))
+                            .child("Применяется ко всему фиду сразу"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("global-variant-select")
+                    .w(px(320.0))
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(theme::SURFACE_RAISED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .cursor_pointer()
+                    .hover(|this| {
+                        this.bg(rgb(theme::SURFACE_HOVER))
+                            .border_color(rgb(theme::MUTED))
+                    })
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        this.open_variant_menu(SelectTarget::Global, event.position(), cx)
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(rgb(theme::TEXT))
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(div().text_sm().text_color(rgb(theme::MUTED)).child("⌄")),
+            )
+            .child(
+                div()
+                    .id("global-variant-apply")
+                    .flex_shrink_0()
+                    .h(px(38.0))
+                    .px(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.0))
+                    .bg(rgb(theme::ACCENT))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::GOOD)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.apply_global_variant(cx)
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::BG_DEEP))
+                            .child("Применить"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(2.0))
+                    .child(div().text_xs().text_color(rgb(status_color)).child(status))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::FAINT))
+                            .truncate()
+                            .child(hint),
+                    ),
+            )
     }
 
     fn render_scrollbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3037,12 +3241,19 @@ impl Render for ReviewApp {
 
 impl ReviewApp {
     fn render_menu(&self, open: OpenSelect, cx: &mut Context<Self>) -> Deferred {
-        let Some(item) = self.images.get(open.image_index) else {
-            return deferred(div());
+        let (name, selected) = match open.target {
+            SelectTarget::Row(image_index) => {
+                let Some(item) = self.images.get(image_index) else {
+                    return deferred(div());
+                };
+                (
+                    item.name.clone(),
+                    self.store.variant_for(&item.name, &self.default_variant),
+                )
+            }
+            SelectTarget::Global => ("Все фотографии".to_string(), self.global_variant.clone()),
         };
-        let name = item.name.clone();
-        let selected = self.store.variant_for(&name, &self.default_variant);
-        let image_index = open.image_index;
+        let target = open.target;
 
         let mut options = div().flex().flex_col().gap(px(1.0));
         let mut choices: Vec<(String, String, String)> = self
@@ -3059,7 +3270,12 @@ impl ReviewApp {
 
         for (id, title, hint) in choices {
             let is_selected = id == selected;
-            let option_id = format!("variant-option-{image_index}-{id}");
+            let option_id = match target {
+                SelectTarget::Row(image_index) => {
+                    format!("variant-option-{image_index}-{id}")
+                }
+                SelectTarget::Global => format!("global-variant-option-{id}"),
+            };
             options = options.child(
                 div()
                     .id(ElementId::Name(option_id.into()))
@@ -3072,8 +3288,11 @@ impl ReviewApp {
                     .cursor_pointer()
                     .when(is_selected, |this| this.bg(rgb(theme::SURFACE_HOVER)))
                     .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.choose_variant(image_index, id.clone(), cx)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| match target {
+                        SelectTarget::Row(image_index) => {
+                            this.choose_variant(image_index, id.clone(), cx)
+                        }
+                        SelectTarget::Global => this.choose_global_variant(id.clone(), cx),
                     }))
                     .child(
                         div()
@@ -3115,7 +3334,11 @@ impl ReviewApp {
             );
         }
 
-        let panel = div()
+        let caption = match target {
+            SelectTarget::Row(_) => "СПОСОБ ДЕТЕКЦИИ",
+            SelectTarget::Global => "СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ",
+        };
+        let mut panel = div()
             .w(px(390.0))
             .p(px(6.0))
             .rounded(px(12.0))
@@ -3133,12 +3356,7 @@ impl ReviewApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::FAINT))
-                            .child("СПОСОБ ДЕТЕКЦИИ"),
-                    )
+                    .child(div().text_xs().text_color(rgb(theme::FAINT)).child(caption))
                     .child(
                         div()
                             .text_sm()
@@ -3148,6 +3366,45 @@ impl ReviewApp {
                     ),
             )
             .child(options);
+
+        if matches!(target, SelectTarget::Global) {
+            let apply_panel = div()
+                .px(px(10.0))
+                .py(px(8.0))
+                .mt(px(4.0))
+                .border_t_1()
+                .border_color(rgb(theme::BORDER_SOFT))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("global-menu-apply")
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(rgb(theme::ACCENT))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(rgb(theme::GOOD)))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.apply_global_variant(cx)
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::BG_DEEP))
+                                .child("Применить ко всем"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::FAINT))
+                        .child("обновит все карточки"),
+                );
+            panel = panel.child(apply_panel);
+        }
 
         deferred(
             anchored()
@@ -3226,9 +3483,11 @@ fn render_meta_panel(
     cx: &mut Context<ReviewApp>,
 ) -> gpui::Div {
     div()
-        .w(px(310.0))
+        .w(px(META_PANEL_WIDTH))
         .flex_shrink_0()
         .h_full()
+        .border_r_1()
+        .border_color(rgb(theme::BORDER_SOFT))
         .p(px(20.0))
         .flex()
         .flex_col()
@@ -3287,7 +3546,7 @@ fn render_meta_panel(
                         .border_color(rgb(theme::MUTED))
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                    this.open_variant_menu(index, event.position(), cx)
+                    this.open_variant_menu(SelectTarget::Row(index), event.position(), cx)
                 }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -3378,22 +3637,45 @@ fn render_photo(
         } => (title.clone(), theme::ACCENT, theme::ACCENT_DARK),
     };
 
+    let (image_size, boxes) = match &result {
+        ResultState::Ready {
+            image_size, boxes, ..
+        } => (*image_size, boxes.clone()),
+        ResultState::Loading { .. } | ResultState::Error { .. } => (None, Vec::new()),
+    };
+    // The photograph is letterboxed inside the fixed photo area, so the boxes
+    // are mapped onto it with the same fit calculation the image uses. Without
+    // a recorded size the image falls back to a normal "contain" fit.
+    let fitted = image_size.map(|size| fit_rect(PHOTO_WIDTH, PHOTO_HEIGHT, size));
+    let (image_left, image_top, image_width, image_height) =
+        fitted.unwrap_or((0.0, 0.0, PHOTO_WIDTH, PHOTO_HEIGHT));
+
+    let picture = match fitted {
+        Some((left, top, width, height)) => img(display_path)
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .object_fit(ObjectFit::Fill),
+        None => img(display_path)
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .w_full()
+            .h_full()
+            .object_fit(ObjectFit::Contain),
+    };
+
     let mut photo = div()
         .relative()
-        .flex_1()
-        .min_w_0()
+        .w(px(PHOTO_WIDTH))
+        .flex_shrink_0()
         .h_full()
         .bg(rgb(theme::BG_DEEP))
-        .border_l_1()
-        .border_color(rgb(theme::BORDER_SOFT))
-        .flex()
-        .items_center()
-        .justify_center()
         .overflow_hidden()
         .child(
-            img(display_path)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
+            picture
                 .with_loading(|| {
                     div()
                         .text_sm()
@@ -3421,24 +3703,43 @@ fn render_photo(
                         )
                         .into_any_element()
                 }),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .top(px(12.0))
-                .max_w(px(520.0))
-                .px(px(9.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .bg(rgb(background))
-                .border_1()
-                .border_color(rgb(color))
-                .text_xs()
-                .text_color(rgb(color))
-                .truncate()
-                .child(badge),
         );
+
+    let mut placed_labels: Vec<(f32, f32, f32)> = Vec::new();
+    for instance in &boxes {
+        if !instance.box_xywh.iter().all(|value| value.is_finite()) {
+            continue;
+        }
+        let left = image_left + instance.box_xywh[0] * image_width;
+        let top = image_top + instance.box_xywh[1] * image_height;
+        let width = (instance.box_xywh[2] * image_width).max(1.0);
+        let height = (instance.box_xywh[3] * image_height).max(1.0);
+        let text = confidence_text(instance.score);
+        let (label_left, label_top, label_width) =
+            place_confidence_label(left, top, height, &text, &placed_labels);
+        placed_labels.push((label_left, label_top, label_width));
+        photo = photo
+            .child(positioned_box(left, top, width, height, theme::HIGHLIGHT))
+            .child(confidence_label(label_left, label_top, text));
+    }
+
+    photo = photo.child(
+        div()
+            .absolute()
+            .left(px(12.0))
+            .top(px(12.0))
+            .max_w(px(520.0))
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(rgb(background))
+            .border_1()
+            .border_color(rgb(color))
+            .text_xs()
+            .text_color(rgb(color))
+            .truncate()
+            .child(badge),
+    );
 
     if !matches!(result, ResultState::Ready { .. }) {
         photo = photo.child(
@@ -3457,6 +3758,80 @@ fn render_photo(
     }
 
     photo
+}
+
+/// Text of one confidence badge; the dataset baseline has no score.
+fn confidence_text(score: Option<f64>) -> String {
+    match score {
+        Some(score) => format!(
+            "Confidence level: {:.0}%",
+            (score * 100.0).clamp(0.0, 100.0)
+        ),
+        None => "Исходная маска".to_string(),
+    }
+}
+
+/// Rough width of a confidence badge, used to keep neighbouring labels apart.
+fn confidence_width(text: &str) -> f32 {
+    (text.chars().count() as f32 * 6.6 + 12.0).min(PHOTO_WIDTH - 4.0)
+}
+
+/// Place the badge above its box, lifting it until it no longer overlaps a
+/// badge that is already drawn. Adjacent plants otherwise hide each other's
+/// confidence in the crowded part of a photograph.
+fn place_confidence_label(
+    box_left: f32,
+    box_top: f32,
+    box_height: f32,
+    text: &str,
+    placed: &[(f32, f32, f32)],
+) -> (f32, f32, f32) {
+    let width = confidence_width(text);
+    let left = box_left
+        .min((PHOTO_WIDTH - width - 2.0).max(0.0))
+        .max(0.0);
+    let mut top = if box_top - BOX_LABEL_HEIGHT >= 2.0 {
+        box_top - BOX_LABEL_HEIGHT
+    } else {
+        box_top + 2.0
+    };
+
+    for _ in 0..6 {
+        let overlaps = placed.iter().any(|&(other_left, other_top, other_width)| {
+            left < other_left + other_width + 4.0
+                && other_left < left + width + 4.0
+                && top < other_top + BOX_LABEL_HEIGHT + 2.0
+                && other_top < top + BOX_LABEL_HEIGHT + 2.0
+        });
+        if !overlaps {
+            break;
+        }
+        top -= BOX_LABEL_HEIGHT + 2.0;
+        if top < 2.0 {
+            top = box_top + box_height + 2.0;
+            break;
+        }
+    }
+
+    let top = top.clamp(2.0, (PHOTO_HEIGHT - BOX_LABEL_HEIGHT).max(2.0));
+    (left, top, width)
+}
+
+/// Confidence badge drawn directly above one detection box.
+fn confidence_label(left: f32, top: f32, text: String) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(rgba(0x0b0c10dd))
+        .border_1()
+        .border_color(rgb(theme::HIGHLIGHT))
+        .text_xs()
+        .text_color(rgb(theme::HIGHLIGHT))
+        .child(text)
 }
 
 fn verdict_row(
