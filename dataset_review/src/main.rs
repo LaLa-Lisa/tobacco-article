@@ -6,6 +6,8 @@
 
 mod app;
 mod dataset;
+mod edits;
+mod export;
 mod results;
 mod theme;
 

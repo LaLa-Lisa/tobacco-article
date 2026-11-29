@@ -1,14 +1,17 @@
 # dataset_review (GPUI)
 
-Two-page desktop prototype for checking how tobacco was detected and segmented
-on each photograph of the dataset.
+Desktop prototype for checking how tobacco was detected and segmented on each
+photograph of the dataset, correcting the active mask, and exporting the reviewed
+dataset.
 
 ![Review feed](docs/page1.png)
 
 The first page is the working review feed. Its right-hand photo shows the result
-of the selected detection method, not just the source image. The second page is
-the detection-method editor: it lists every way tobacco is detected for the
-dataset and lets you add prompt or reference-box methods.
+of the selected detection method, not just the source image. A photograph's
+active mask and boxes can be corrected in a per-photo editor, and the reviewed
+photographs can be exported together with tobacco and weed masks. The second
+page is the detection-method editor: it lists every way tobacco is detected for
+the dataset and lets you add prompt or reference-box methods.
 
 ## Page 1 — review feed
 
@@ -34,6 +37,14 @@ dataset and lets you add prompt or reference-box methods.
   added on the second page immediately become selectable here.
 - Checking one box clears the other; checking the selected box again clears the
   verdict. Every change is written to disk immediately.
+- When **СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ** is `Исходная маска`, the second toolbar
+  row shows the **weed** and **tabacco** checkboxes. They choose which classes
+  of the dataset mask are painted on every baseline photo: weed only, tobacco
+  only, both (default), or neither. Hiding tobacco also hides its boxes.
+- **Отметить все «пиздато»** sets the good verdict for every photograph in one
+  action and keeps the detection method already selected for each of them.
+- **Выгрузить датасет** starts the export described below; its progress and the
+  final directory are shown in the same toolbar row.
 
 ### Detection results on the right
 
@@ -76,6 +87,69 @@ the error and the log keeps the traceback.
 The header shows the number of reviewed photographs, the verdict totals and the
 overall progress. The footer shows the dataset path, the SAM 3 worker state and
 the autosave targets.
+
+### Editing the active mask and boxes
+
+![Mask editor](docs/editor.png)
+
+Every card whose current result has a pixel mask shows **Редактировать маску и
+боксы**. The dataset baseline always has one; a SAM 3 card enables the button as
+soon as its result is ready. The button opens a full-page editor for that one
+photograph and that one detection method:
+
+- **Кисть: табак** paints the tobacco class, **Кисть: weed** (for `Исходная
+  маска`, whose mask has both classes) paints weed, **Ластик** erases, and
+  **Боксы** switches to box editing. The brush size is changed with `−` / `+`.
+  SAM 3 methods show only the tobacco brush because those masks have no weed
+  class.
+- In box mode, dragging inside a box moves it, dragging a corner resizes it,
+  and dragging on empty space creates a new box. The box list on the left shows
+  normalized coordinates and deletes individual boxes.
+- **Сохранить** writes the class mask to `state/edits/<key>.png` and its boxes
+  to `state/edits.json`. The record belongs to the method id and file name, so
+  two different methods can have different corrections for the same photo.
+- **← К фиду** leaves the editor without saving. **Удалить правку** (shown when
+  a saved correction exists) removes it and reloads the method's own output.
+
+A saved correction takes priority over the method output and over the cached
+overlay: the card shows the edited mask, the edited boxes and a **ручная
+правка** badge. Existing SAM 3 boxes keep their confidence values; boxes drawn
+by hand show **Ручная правка** instead. Selecting another method on the card
+shows that method normally, and selecting the edited one again restores the
+correction. The generated edit overlay is cached under `state/edits/` and is
+rebuilt when the edit is saved again.
+
+When the page-1 class filter hides tobacco, an edited card shows only weed and
+hides its boxes; hiding both classes leaves the plain photograph.
+
+### Dataset export
+
+**Выгрузить датасет** exports only the photographs marked **пиздато**. For every
+such photograph it writes:
+
+```
+exports/export-<timestamp>/
+├── images/<image>             # the source photograph
+├── masks/tobacco/<image>      # active tobacco mask, 0/255
+├── masks/weed/<image>         # weed mask taken from Исходная маска, 0/255
+├── overlays/<image>           # tobacco orange + weed blue review overlay
+├── manifest.json
+└── manifest.csv
+```
+
+The tobacco mask is the active variation for that card at that moment: a saved
+manual edit when one exists, otherwise the selected method's mask (SAM 3 or the
+original tobacco class). The weed mask is always class 2 of the dataset's
+`semantic_masks`, as for the original mask. `manifest.json` records the image,
+method id/name, whether the tobacco mask was edited, image size, foreground
+pixel counts and relative mask paths; `manifest.csv` has the same table.
+Photographs that cannot produce a mask are listed in `errors` in the manifest
+and do not stop the rest of the export. If a good photograph uses a SAM 3 method
+that has not been computed yet, the export pauses on that card, lets the worker
+finish it, and continues without blocking the window.
+
+The default export root is `dataset_review/exports`; it can be changed with
+`DATASET_REVIEW_EXPORTS` or `--exports`.
 
 ## Page 2 — detection methods
 
@@ -124,6 +198,9 @@ Defaults are resolved relative to this package:
 | Run config | `../experiments/reproductions/tobacco-pseudolabels-1/config.json` |
 | Review state | `state/reviews.json` (git-ignored) |
 | Detection methods | `state/methods.json` (git-ignored) |
+| Manual mask/box edits | `state/edits.json` (git-ignored) |
+| Edit masks and overlays | `state/edits` (git-ignored) |
+| Dataset exports | `exports` (git-ignored) |
 | Result overlays | `state/masks` (git-ignored) |
 | SAM 3 worker log | `state/sam3_worker.log` (git-ignored) |
 | SAM 3 checkpoint | `../weights/original/sam3.pt` |
@@ -137,6 +214,9 @@ $env:DATASET_REVIEW_CONFIG = "E:\path\to\config.json"
 $env:DATASET_REVIEW_STATE  = "E:\path\to\reviews.json"
 $env:DATASET_REVIEW_METHODS = "E:\path\to\methods.json"
 $env:DATASET_REVIEW_MASKS = "E:\path\to\masks"
+$env:DATASET_REVIEW_EDITS = "E:\path\to\edits.json"
+$env:DATASET_REVIEW_EDIT_MASKS = "E:\path\to\edits"
+$env:DATASET_REVIEW_EXPORTS = "E:\path\to\exports"
 $env:DATASET_REVIEW_PYTHON = "E:\path\to\.venv\Scripts\python.exe"
 $env:DATASET_REVIEW_DEFAULT_VARIANT = "original"
 
@@ -148,6 +228,8 @@ or with command-line flags:
 ```powershell
 cargo run -- --images E:\path\to\images --state E:\path\to\reviews.json
 cargo run -- --methods E:\path\to\methods.json --masks E:\path\to\masks
+cargo run -- --edits E:\path\to\edits.json --edit-masks E:\path\to\edits
+cargo run -- --exports E:\path\to\exports
 cargo run -- --python E:\path\to\.venv\Scripts\python.exe
 cargo run -- --default-variant reference_box
 ```
@@ -168,6 +250,30 @@ The review state is a small JSON document keyed by file name:
 the app restarts; a malformed or missing file starts an empty store. Entries
 that still reference the removed `yolo_boxes` variant are migrated to
 `original`.
+
+Manual corrections are a separate, versioned file keyed by a hash of method id
+and image name. `updated` is the save time in Unix milliseconds and is part of
+the generated overlay name, so a new save never shows the previous overlay:
+
+```json
+{
+  "version": 1,
+  "edits": {
+    "150cb393f1dc83b4": {
+      "mask": "150cb393f1dc83b4.png",
+      "image_size": [480, 352],
+      "boxes": [
+        { "box_xywh": [0.2417, 0.4744, 0.4396, 0.5], "score": null }
+      ],
+      "updated": 1795968511481
+    }
+  }
+}
+```
+
+The mask file is a grayscale class mask (0 background, 1 tobacco, 2 weed) under
+`state/edits`. Deleting a record or its mask falls back to the method's own
+result on the next frame.
 
 The methods file is a versioned list; the app seeds the defaults from the run
 config on first launch:
@@ -224,6 +330,11 @@ boxes taken from the dataset mask, and `instances` is `null` only for a baseline
 overlay that had no components. Delete `state/masks` to force every method to be
 recomputed.
 
+Next to every `<key>.png` overlay the SAM 3 worker writes `<key>.mask.png`, a
+255/0 binary tobacco mask. The mask editor and the dataset export read that file,
+not the tinted PNG. The overlay render version is part of the cache key, so
+overlays produced before masks existed are not reused.
+
 ## Build and run
 
 Prerequisites are unchanged from the GPUI bootstrap: Rust 1.85+ with the MSVC
@@ -261,22 +372,27 @@ HLSL shaders are precompiled.
 dataset_review/
 ├── Cargo.toml
 ├── docs/                 # screenshots
+├── exports/              # dataset exports (git-ignored)
 ├── python/
-│   └── sam3_worker.py    # line-delimited JSON SAM 3 worker + overlay writer
-├── state/                # local review, methods and result cache (git-ignored)
+│   └── sam3_worker.py    # line-delimited JSON SAM 3 worker + overlay/mask writer
+├── state/                # local review, methods, edits and result cache (git-ignored)
 └── src/
     ├── main.rs           # window and application entry point
-    ├── app.rs            # two-page shell, feed, result badges, methods editor
+    ├── app.rs            # two-page shell, feed, mask editor, export and methods editor
     ├── dataset.rs        # image scan, state, run config, detection methods
-    ├── results.rs        # result keys, local overlays, worker client, cache
+    ├── edits.rs          # manual edit store, class masks and overlay cache
+    ├── export.rs         # dataset export directories and manifests
+    ├── results.rs        # result keys, overlays, worker client, cache
     └── theme.rs          # colours
 ```
 
-`dataset.rs` and `results.rs` are UI-independent and covered by unit tests for
-natural ordering, image filtering, state round-trips, verdict clearing, method
-seeding, legacy YOLO migration, reference-box persistence, result-key stability,
-metadata round-trips, applying one variant to every photo, worker responses with
-instance boxes, and original-mask overlays with component boxes.
+`dataset.rs`, `edits.rs`, `export.rs` and `results.rs` are UI-independent and
+covered by unit tests for natural ordering, image filtering, state round-trips,
+verdict clearing, method seeding, legacy YOLO migration, reference-box
+persistence, result-key stability, metadata round-trips, applying one variant to
+every photo, marking every photo good, worker responses with instance boxes,
+original-mask overlays with component boxes, class visibility, edit round-trips
+and the export manifest.
 
 ## Verified here
 
@@ -284,7 +400,7 @@ instance boxes, and original-mask overlays with component boxes.
 | --- | --- |
 | `cargo build --offline` | OK |
 | `cargo build --release --offline` | OK |
-| `cargo test --offline` | 17 tests pass |
+| `cargo test --offline` | 25 tests pass |
 | `cargo clippy --offline --all-targets` | no warnings from the app |
 | Feed renders 2508 photos, wheel scrolling and lazy image loading | OK |
 | Scrollbar thumb follows the feed; track click and drag scroll the list | OK |
@@ -296,6 +412,12 @@ instance boxes, and original-mask overlays with component boxes.
 | New methods appear in the page-1 dropdown | OK |
 | Reference-box editor selects images, draws a box, and persists normalized coordinates | OK |
 | Verdicts are mutually exclusive and can be cleared | OK |
+| **weed** / **tabacco** checkboxes show both classes, one class or neither | OK |
+| **Отметить все «пиздато»** writes the good verdict for all 2508 photos and keeps variants | OK (`verdict_applies_to_every_photo_and_keeps_variants`) |
+| Mask editor paints tobacco/weed, erases, adds and deletes boxes | OK |
+| Saved edit appears on the card with a **ручная правка** badge and survives a restart | OK |
+| SAM 3 writes `<key>.mask.png` and the editor opens it | OK |
+| Export writes only good photos, edited tobacco and original weed masks, and both manifests | OK (3-photo run) |
 | Second page reads the pseudo-label run config | OK |
 | Reference-box method runs SAM 3 and draws a 4-instance overlay (best score 0.95) | OK |
 | Real SAM 3 run returns one box and score per instance in the side-car | OK |
@@ -328,6 +450,12 @@ explicit origin.
   notebooks 04 and 06 do. That path is experimental and version-sensitive.
 - `reference_box` boxes are normalized samples for SAM 3 prompting; they are not
   ground-truth annotations and are not evaluated by this app.
+- Manual mask/box edits are review material as well. They are stored per method
+  and photograph, they override the method output on the card and in the export,
+  and they are not written back into `semantic_masks` or the pseudo-label run.
+- In an exported overlay tobacco is painted over weed where the two masks
+  overlap. The two binary mask directories stay independent, so the weed file is
+  still exactly class 2 of the dataset mask.
 - The result cache is local PNG/JSON data and can be deleted at any time.
 - No installer is produced; the app is a single `dataset_review.exe`, but it
   needs the Python environment for non-baseline methods.

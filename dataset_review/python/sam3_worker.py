@@ -242,7 +242,7 @@ def instance_box(mask: np.ndarray) -> list[float]:
     ]
 
 
-def write_overlay(image: Image.Image, instances, output_path: Path) -> float:
+def write_overlay(image: Image.Image, instances, output_path: Path) -> tuple[float, Path]:
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     shape = rgb.shape[:2]
     union = np.zeros(shape, dtype=bool)
@@ -262,7 +262,12 @@ def write_overlay(image: Image.Image, instances, output_path: Path) -> float:
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(np.clip(out, 0.0, 255.0).astype(np.uint8)).save(output_path)
-    return float(union.mean())
+
+    # The mask editor needs the pixels, not the tinted overlay. The file name
+    # mirrors the Rust side's ``mask_path``: <key>.mask.png next to <key>.png.
+    mask_path = output_path.with_name(f"{output_path.stem}.mask.png")
+    Image.fromarray((union.astype(np.uint8) * 255)).save(mask_path)
+    return float(union.mean()), mask_path
 
 
 def handle(request: dict) -> dict:
@@ -274,11 +279,12 @@ def handle(request: dict) -> dict:
     )
     ordered = sorted(instances, key=lambda item: -item[0])
     overlay = Path(request["output"])
-    fraction = write_overlay(image, ordered, overlay)
+    fraction, mask_path = write_overlay(image, ordered, overlay)
     best = float(ordered[0][0]) if ordered else None
     return {
         "ok": True,
         "output": str(overlay),
+        "mask": str(mask_path),
         "instances": len(ordered),
         "score": best,
         "mask_fraction": fraction,

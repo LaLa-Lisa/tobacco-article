@@ -15,6 +15,9 @@ pub const ACCENT: u32 = 0x72c279;
 pub const ACCENT_DARK: u32 = 0x1f3322;
 /// Orange used for detected tobacco: mask tint, boxes and confidences.
 pub const HIGHLIGHT: u32 = 0xff8a1e;
+/// Blue used for weed in the dataset baseline mask.
+pub const WEED: u32 = 0x487aff;
+pub const WEED_DARK: u32 = 0x17233d;
 pub const GOOD: u32 = 0x5cc07d;
 pub const GOOD_DARK: u32 = 0x173322;
 pub const BAD: u32 = 0xdd6b73;

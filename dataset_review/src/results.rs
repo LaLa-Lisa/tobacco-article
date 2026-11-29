@@ -24,7 +24,7 @@ pub const DEFAULT_CONFIDENCE: f64 = 0.7;
 
 /// Version of the overlay look itself. Bump it whenever mask colours or baked
 /// annotations change so old PNGs are never reused with the previous style.
-pub const OVERLAY_RENDER_VERSION: u32 = 2;
+pub const OVERLAY_RENDER_VERSION: u32 = 3;
 
 /// How much of the image one tobacco component must cover to get a box.
 const MIN_COMPONENT_FRACTION: f64 = 0.001;
@@ -74,6 +74,41 @@ pub fn overlay_path(masks_dir: &Path, key: &str) -> PathBuf {
 
 pub fn metadata_path(masks_dir: &Path, key: &str) -> PathBuf {
     masks_dir.join(format!("{key}.json"))
+}
+
+/// Binary/class mask that belongs to a result overlay. The dataset baseline
+/// stores class ids (1 tobacco, 2 weed); SAM 3 results store a binary tobacco
+/// mask. The mask is the editable source of truth, the PNG overlay is only for
+/// display.
+pub fn mask_path(masks_dir: &Path, key: &str) -> PathBuf {
+    masks_dir.join(format!("{key}.mask.png"))
+}
+
+/// Which mask classes an overlay shows. For the dataset baseline the user can
+/// hide tobacco, weed, or both from the page-1 toolbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleClasses {
+    pub tobacco: bool,
+    pub weed: bool,
+}
+
+impl Default for VisibleClasses {
+    fn default() -> Self {
+        Self {
+            tobacco: true,
+            weed: true,
+        }
+    }
+}
+
+impl VisibleClasses {
+    pub fn tag(self) -> String {
+        format!(
+            "t{}w{}",
+            u8::from(self.tobacco),
+            u8::from(self.weed)
+        )
+    }
 }
 
 /// Last path component plus size and modification time, used to invalidate
@@ -131,8 +166,14 @@ pub fn method_signature(
 }
 
 /// Signature of the dataset baseline overlay, which has no detection method.
-pub fn original_signature(dataset_key: &str) -> String {
-    format!("original|dataset={dataset_key}|render={OVERLAY_RENDER_VERSION}")
+///
+/// The visible classes are part of the signature: hiding tobacco or weed must
+/// not reuse the overlay of the previous class selection.
+pub fn original_signature(dataset_key: &str, visible: VisibleClasses) -> String {
+    format!(
+        "original|dataset={dataset_key}|visible={}|render={OVERLAY_RENDER_VERSION}",
+        visible.tag()
+    )
 }
 
 /// Stable cache key for one image and one method signature.
@@ -226,10 +267,12 @@ pub struct OriginalOverlay {
 /// Class 1 is tobacco, class 2 is weed; the background stays untouched. The
 /// tobacco colour is the same orange as the SAM 3 overlay, and every tobacco
 /// component gets a bounding box so both kinds of result are comparable.
+/// `visible` lets the page-1 toolbar hide one or both classes.
 pub fn write_original_overlay(
     image_path: &Path,
     mask_path: &Path,
     output_path: &Path,
+    visible: VisibleClasses,
 ) -> Result<OriginalOverlay, String> {
     let image = image::open(image_path)
         .map_err(|error| format!("Не удалось открыть {}: {error}", image_path.display()))?
@@ -237,20 +280,41 @@ pub fn write_original_overlay(
     let mask = image::open(mask_path)
         .map_err(|error| format!("Не удалось открыть {}: {error}", mask_path.display()))?
         .to_luma8();
+
+    let image_size = write_class_overlay(&image, &mask, output_path, visible)?;
+
+    Ok(OriginalOverlay {
+        image_size,
+        boxes: tobacco_boxes(&mask),
+    })
+}
+
+/// Blend the visible classes of a class mask over an already decoded image.
+///
+/// Shared by the dataset baseline, the manual mask editor and the dataset
+/// export, so all three show the same colours for the same classes.
+pub fn write_class_overlay(
+    image: &image::RgbImage,
+    mask: &image::GrayImage,
+    output_path: &Path,
+    visible: VisibleClasses,
+) -> Result<[u32; 2], String> {
     if image.dimensions() != mask.dimensions() {
         return Err(format!(
-            "Размер исходной маски {} не совпадает с фотографией {}",
-            mask_path.display(),
-            image_path.display()
+            "Размер маски {}x{} не совпадает с фотографией {}x{}",
+            mask.width(),
+            mask.height(),
+            image.width(),
+            image.height()
         ));
     }
 
-    let mut overlay = image::RgbaImage::new(image.width(), image.height());
+    let mut overlay = image::RgbImage::new(image.width(), image.height());
     for (x, y, pixel) in image.enumerate_pixels() {
         let class = mask.get_pixel(x, y)[0];
         let (color, alpha) = match class {
-            1 => ([255.0, 128.0, 26.0], 0.5),
-            2 => ([72.0, 122.0, 255.0], 0.28),
+            1 if visible.tobacco => ([255.0, 128.0, 26.0], 0.5),
+            2 if visible.weed => ([72.0, 122.0, 255.0], 0.28),
             _ => ([0.0, 0.0, 0.0], 0.0),
         };
         let rgb = if alpha > 0.0 {
@@ -258,7 +322,7 @@ pub fn write_original_overlay(
         } else {
             pixel.0
         };
-        overlay.put_pixel(x, y, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        overlay.put_pixel(x, y, image::Rgb(rgb));
     }
 
     if let Some(parent) = output_path.parent() {
@@ -269,9 +333,46 @@ pub fn write_original_overlay(
         .save(output_path)
         .map_err(|error| format!("Не удалось записать {}: {error}", output_path.display()))?;
 
-    Ok(OriginalOverlay {
-        image_size: [image.width(), image.height()],
-        boxes: tobacco_boxes(&mask),
+    Ok([image.width(), image.height()])
+}
+
+/// Read a class mask (0 background, 1 tobacco, 2 weed) from disk.
+pub fn read_class_mask(path: &Path) -> Result<image::GrayImage, String> {
+    image::open(path)
+        .map(|image| image.to_luma8())
+        .map_err(|error| format!("Не удалось открыть маску {}: {error}", path.display()))
+}
+
+/// Keep only one class of a class mask as a 0/255 binary mask.
+pub fn class_binary(mask: &image::GrayImage, class: u8) -> image::GrayImage {
+    image::GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
+        if mask.get_pixel(x, y)[0] == class {
+            image::Luma([255])
+        } else {
+            image::Luma([0])
+        }
+    })
+}
+
+/// Turn any grayscale mask into a 0/255 binary mask.
+pub fn threshold_binary(mask: &image::GrayImage, threshold: u8) -> image::GrayImage {
+    image::GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
+        if mask.get_pixel(x, y)[0] > threshold {
+            image::Luma([255])
+        } else {
+            image::Luma([0])
+        }
+    })
+}
+
+/// Turn a 0/255 binary mask into a class mask with ids 0 and `class`.
+pub fn binary_to_class(mask: &image::GrayImage, class: u8) -> image::GrayImage {
+    image::GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
+        if mask.get_pixel(x, y)[0] > 127 {
+            image::Luma([class])
+        } else {
+            image::Luma([0])
+        }
     })
 }
 
@@ -370,6 +471,9 @@ struct WorkerRequest {
 pub struct WorkerResponse {
     pub ok: bool,
     pub output: Option<PathBuf>,
+    /// Binary tobacco mask written next to the overlay; the mask editor needs
+    /// pixels, not the tinted PNG.
+    pub mask: Option<PathBuf>,
     pub instances: Option<usize>,
     pub score: Option<f64>,
     pub image_size: Option<[u32; 2]>,
@@ -529,6 +633,10 @@ fn worker_response(value: Value) -> WorkerResponse {
             .get("output")
             .and_then(Value::as_str)
             .map(PathBuf::from),
+        mask: value
+            .get("mask")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         instances: value
             .get("instances")
             .and_then(Value::as_u64)
@@ -582,6 +690,7 @@ fn worker_failure(message: &str, log_path: &Path) -> WorkerResponse {
     WorkerResponse {
         ok: false,
         output: None,
+        mask: None,
         instances: None,
         score: None,
         image_size: None,
@@ -698,7 +807,13 @@ mod tests {
         let mask = image::GrayImage::from_raw(2, 1, vec![1, 2]).unwrap();
         mask.save(&mask_path).unwrap();
 
-        let overlay = write_original_overlay(&image_path, &mask_path, &output_path).unwrap();
+        let overlay = write_original_overlay(
+            &image_path,
+            &mask_path,
+            &output_path,
+            VisibleClasses::default(),
+        )
+        .unwrap();
         assert_eq!(overlay.image_size, [2, 1]);
         let tinted = image::open(&output_path).unwrap().to_rgb8();
         let tobacco = tinted.get_pixel(0, 0).0;
@@ -710,6 +825,69 @@ mod tests {
         assert!(weed[2] > weed[0], "weed is tinted blue");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn original_overlay_hides_deselected_classes() {
+        let dir = temp_dir("overlay_visibility");
+        let image_path = dir.join("image.png");
+        let mask_path = dir.join("mask.png");
+        let output_path = dir.join("overlay.png");
+
+        let image = image::RgbImage::from_pixel(2, 1, image::Rgb([100, 100, 100]));
+        image.save(&image_path).unwrap();
+        let mask = image::GrayImage::from_raw(2, 1, vec![1, 2]).unwrap();
+        mask.save(&mask_path).unwrap();
+
+        let visible = VisibleClasses {
+            tobacco: false,
+            weed: true,
+        };
+        write_original_overlay(&image_path, &mask_path, &output_path, visible).unwrap();
+        let tinted = image::open(&output_path).unwrap().to_rgb8();
+        assert_eq!(
+            tinted.get_pixel(0, 0).0,
+            [100, 100, 100],
+            "tobacco is hidden"
+        );
+        assert!(tinted.get_pixel(1, 0).0[2] > tinted.get_pixel(1, 0).0[0]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn original_signature_tracks_visible_classes() {
+        let both = original_signature("dataset", VisibleClasses::default());
+        let weed_only = original_signature(
+            "dataset",
+            VisibleClasses {
+                tobacco: false,
+                weed: true,
+            },
+        );
+        let tobacco_only = original_signature(
+            "dataset",
+            VisibleClasses {
+                tobacco: true,
+                weed: false,
+            },
+        );
+        assert_ne!(both, weed_only);
+        assert_ne!(both, tobacco_only);
+        assert_ne!(weed_only, tobacco_only);
+        assert_ne!(
+            result_key(&both, "image.png"),
+            result_key(&weed_only, "image.png")
+        );
+    }
+
+    #[test]
+    fn class_binary_keeps_only_one_class() {
+        let mask = image::GrayImage::from_raw(4, 1, vec![0, 1, 2, 1]).unwrap();
+        let tobacco = class_binary(&mask, 1);
+        assert_eq!(tobacco.as_raw(), &vec![0, 255, 0, 255]);
+        let weed = class_binary(&mask, 2);
+        assert_eq!(weed.as_raw(), &vec![0, 0, 255, 0]);
     }
 
     #[test]

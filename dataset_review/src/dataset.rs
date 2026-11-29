@@ -697,6 +697,22 @@ impl ReviewStore {
             .or_insert_with(|| ReviewEntry::new(default_variant));
         entry.verdict = verdict;
     }
+
+    /// Give every listed photograph the same verdict without touching the
+    /// method chosen for it. Used by the page-1 "mark every photo" button.
+    pub fn set_verdict_for_all<'a>(
+        &mut self,
+        names: impl Iterator<Item = &'a str>,
+        verdict: Verdict,
+        default_variant: &str,
+    ) -> usize {
+        let mut updated = 0;
+        for name in names {
+            self.set_verdict(name, verdict, default_variant);
+            updated += 1;
+        }
+        updated
+    }
 }
 
 /// Review totals used by the header and the second-page summary.
@@ -1036,5 +1052,27 @@ mod tests {
         assert_eq!(store.verdict_for("image_000001.png"), Verdict::Good);
         assert_eq!(store.verdict_for("image_000002.png"), Verdict::Bad);
         assert_eq!(store.verdict_for("image_000003.png"), Verdict::None);
+    }
+
+    #[test]
+    fn verdict_applies_to_every_photo_and_keeps_variants() {
+        let mut store = ReviewStore::new("test");
+        store.set_variant("image_000001.png", "text");
+        store.set_variant("image_000002.png", "original");
+
+        let names = ["image_000001.png", "image_000002.png", "image_000003.png"];
+        let updated =
+            store.set_verdict_for_all(names.iter().copied(), Verdict::Good, "reference_box");
+
+        assert_eq!(updated, 3);
+        for name in names {
+            assert_eq!(store.verdict_for(name), Verdict::Good);
+        }
+        assert_eq!(store.variant_for("image_000001.png", "text"), "text");
+        assert_eq!(store.variant_for("image_000002.png", "original"), "original");
+        assert_eq!(
+            store.variant_for("image_000003.png", "reference_box"),
+            "reference_box"
+        );
     }
 }
