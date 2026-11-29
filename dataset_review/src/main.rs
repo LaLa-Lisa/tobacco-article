@@ -8,6 +8,7 @@ mod app;
 mod dataset;
 mod edits;
 mod export;
+mod folder_picker;
 mod results;
 mod theme;
 

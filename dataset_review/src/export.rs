@@ -20,7 +20,32 @@ pub fn default_root() -> PathBuf {
     if let Some(value) = setting("--exports", "DATASET_REVIEW_EXPORTS") {
         return PathBuf::from(value);
     }
+    if let Ok(saved) = fs::read_to_string(saved_root_path()) {
+        let saved = saved.trim();
+        if !saved.is_empty() {
+            return PathBuf::from(saved);
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("exports")
+}
+
+/// Small text file remembering the last folder chosen in the folder dialog.
+pub fn saved_root_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("state")
+        .join("export_root.txt")
+}
+
+/// Remember the chosen root for the next launch. Environment/CLI overrides
+/// still win over this value.
+pub fn remember_root(root: &Path) -> Result<(), String> {
+    let path = saved_root_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+    }
+    fs::write(&path, root.display().to_string())
+        .map_err(|error| format!("Не удалось сохранить {}: {error}", path.display()))
 }
 
 fn setting(flag: &str, environment: &str) -> Option<String> {
@@ -174,6 +199,8 @@ pub struct ExportManifest {
     pub dataset: String,
     pub created_at: u64,
     pub images: usize,
+    /// The export was stopped by the user before the last photograph.
+    pub cancelled: bool,
     pub errors: Vec<String>,
     pub rows: Vec<ExportRow>,
 }
@@ -184,6 +211,7 @@ pub fn finish(
     dataset: &str,
     rows: Vec<ExportRow>,
     errors: Vec<String>,
+    cancelled: bool,
 ) -> Result<PathBuf, String> {
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -194,6 +222,7 @@ pub fn finish(
         dataset: dataset.to_string(),
         created_at,
         images: rows.len(),
+        cancelled,
         errors,
         rows,
     };
@@ -285,7 +314,7 @@ mod tests {
         assert!(dir.join("masks/weed/image_000001.png").is_file());
         assert!(dir.join("overlays/image_000001.png").is_file());
 
-        let manifest_path = finish(&dir, "test", vec![row], Vec::new()).unwrap();
+        let manifest_path = finish(&dir, "test", vec![row], Vec::new(), false).unwrap();
         let raw = fs::read_to_string(&manifest_path).unwrap();
         let manifest: ExportManifest = serde_json::from_str(&raw).unwrap();
         assert_eq!(manifest.images, 1);

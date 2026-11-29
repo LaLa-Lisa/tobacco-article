@@ -1074,5 +1074,15 @@ mod tests {
             store.variant_for("image_000003.png", "reference_box"),
             "reference_box"
         );
+
+        // The same bulk action with Verdict::None is what the toggle button
+        // uses to uncheck every photo again.
+        let cleared =
+            store.set_verdict_for_all(names.iter().copied(), Verdict::None, "reference_box");
+        assert_eq!(cleared, 3);
+        for name in names {
+            assert_eq!(store.verdict_for(name), Verdict::None);
+        }
+        assert_eq!(store.variant_for("image_000001.png", "text"), "text");
     }
 }

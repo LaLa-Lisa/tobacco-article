@@ -31,6 +31,7 @@ use crate::dataset::{
 };
 use crate::edits::{self, EditRecord, EditStore};
 use crate::export::{self, ExportInput, ExportRow};
+use crate::folder_picker;
 use crate::results::{
     self, InstanceBox, ResultMetadata, Sam3Worker, VisibleClasses, WorkerResponse,
 };
@@ -223,6 +224,7 @@ struct ExportJob {
     errors: Vec<String>,
     status: String,
     finished: bool,
+    cancelled: bool,
 }
 
 enum ExportMaskOutcome {
@@ -261,7 +263,8 @@ pub struct ReviewApp {
     /// Page-1 class filter for the dataset baseline overlay.
     show_tobacco: bool,
     show_weed: bool,
-    marked_all: Option<usize>,
+    bulk_status: Option<String>,
+    export_root: PathBuf,
     export: Option<ExportJob>,
     export_error: Option<String>,
     input_focus: FocusHandle,
@@ -351,7 +354,8 @@ impl ReviewApp {
             editor: None,
             show_tobacco: true,
             show_weed: true,
-            marked_all: None,
+            bulk_status: None,
+            export_root: export::default_root(),
             export: None,
             export_error: None,
             input_focus: cx.focus_handle(),
@@ -1296,14 +1300,44 @@ impl ReviewApp {
         cx.notify();
     }
 
-    fn mark_all_good(&mut self, cx: &mut Context<Self>) {
+    fn all_good(&self) -> bool {
+        !self.images.is_empty()
+            && self
+                .images
+                .iter()
+                .all(|item| self.store.verdict_for(&item.name) == Verdict::Good)
+    }
+
+    /// The bulk button marks every photo good; when every photo is already
+    /// good, the same button clears all verdicts again.
+    fn toggle_all_good(&mut self, cx: &mut Context<Self>) {
+        let clear = self.all_good();
+        let verdict = if clear { Verdict::None } else { Verdict::Good };
         let names: Vec<String> = self.images.iter().map(|item| item.name.clone()).collect();
         let default_variant = self.default_variant.clone();
-        let updated =
-            self.store
-                .set_verdict_for_all(names.iter().map(String::as_str), Verdict::Good, &default_variant);
+        let updated = self.store.set_verdict_for_all(
+            names.iter().map(String::as_str),
+            verdict,
+            &default_variant,
+        );
         self.persist();
-        self.marked_all = Some(updated);
+        self.bulk_status = Some(if clear {
+            format!("Отметки сняты: {updated} фото")
+        } else {
+            format!("Отмечено: {updated} фото")
+        });
+        cx.notify();
+    }
+
+    fn choose_export_root(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = folder_picker::pick_folder() else {
+            return;
+        };
+        self.export_root = folder;
+        self.export_error = None;
+        if let Err(error) = export::remember_root(&self.export_root) {
+            self.export_error = Some(error);
+        }
         cx.notify();
     }
 
@@ -1327,15 +1361,17 @@ impl ReviewApp {
             })
             .collect();
         if items.is_empty() {
+            self.export = None;
             self.export_error =
                 Some("Нет фотографий с отметкой «пиздато» — сначала отметьте их.".to_string());
             cx.notify();
             return;
         }
 
-        let dir = match export::create_run_dir(&export::default_root()) {
+        let dir = match export::create_run_dir(&self.export_root) {
             Ok(dir) => dir,
             Err(error) => {
+                self.export = None;
                 self.export_error = Some(error);
                 cx.notify();
                 return;
@@ -1350,6 +1386,7 @@ impl ReviewApp {
             errors: Vec::new(),
             status: "Экспорт: готовим маски…".to_string(),
             finished: false,
+            cancelled: false,
         });
         self.export_tick(cx);
         cx.notify();
@@ -1363,15 +1400,17 @@ impl ReviewApp {
         let rows = job.rows.clone();
         let errors = job.errors.clone();
         let total = job.items.len();
+        let cancelled = job.cancelled;
         let dataset = self.dataset_key.clone();
-        let result = export::finish(&dir, &dataset, rows, errors.clone());
+        let result = export::finish(&dir, &dataset, rows, errors.clone(), cancelled);
         if let Some(job) = self.export.as_mut() {
             job.finished = true;
             match result {
                 Ok(_) => {
                     job.status = format!(
-                        "Готово: {}/{total} фото → {} (ошибок: {})",
-                        job.rows.len(),
+                        "{}: {}/{total} фото → {} (ошибок: {})",
+                        if cancelled { "Отменено" } else { "Готово" },
+                        job.index,
                         tail_path(&dir, 3),
                         errors.len()
                     );
@@ -1381,6 +1420,18 @@ impl ReviewApp {
                 }
             }
         }
+    }
+
+    fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.export.as_mut() else {
+            return;
+        };
+        if job.finished {
+            return;
+        }
+        job.cancelled = true;
+        self.finish_export();
+        cx.notify();
     }
 
     /// Move the export forward until it needs a SAM 3 result that is not ready.
@@ -2286,25 +2337,8 @@ impl ReviewApp {
             theme::FAINT
         };
         let show_classes = self.global_variant == "original";
-        let exporting = self.export.as_ref().is_some_and(|job| !job.finished);
-        let export_status = if let Some(job) = self.export.as_ref() {
-            job.status.clone()
-        } else if let Some(error) = self.export_error.as_ref() {
-            format!("Экспорт: {error}")
-        } else {
-            "Выгружаются только фото с отметкой «пиздато»".to_string()
-        };
-        let export_color = if self.export_error.is_some() {
-            theme::BAD
-        } else if self.export.as_ref().is_some_and(|job| job.finished) {
-            theme::GOOD
-        } else {
-            theme::FAINT
-        };
-        let marked_status = self
-            .marked_all
-            .map(|count| format!("Отмечено: {count} фото"))
-            .unwrap_or_default();
+        let all_good = self.all_good();
+        let bulk_status = self.bulk_status.clone().unwrap_or_default();
 
         let mut second_row = div()
             .flex_shrink_0()
@@ -2350,7 +2384,7 @@ impl ReviewApp {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::FAINT))
-                    .child(marked_status),
+                    .child(bulk_status),
             )
             .child(
                 div()
@@ -2362,74 +2396,37 @@ impl ReviewApp {
                     .items_center()
                     .justify_center()
                     .rounded(px(7.0))
-                    .bg(rgb(theme::GOOD_DARK))
+                    .bg(rgb(if all_good {
+                        theme::BAD_DARK
+                    } else {
+                        theme::GOOD_DARK
+                    }))
                     .border_1()
-                    .border_color(rgb(theme::GOOD))
+                    .border_color(rgb(if all_good {
+                        theme::BAD
+                    } else {
+                        theme::GOOD
+                    }))
                     .cursor_pointer()
                     .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.mark_all_good(cx)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::GOOD))
-                            .child("Отметить все «пиздато»"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("export-dataset")
-                    .flex_shrink_0()
-                    .h(px(32.0))
-                    .px(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.0))
-                    .bg(if exporting {
-                        rgb(theme::SURFACE_RAISED)
-                    } else {
-                        rgb(theme::ACCENT_DARK)
-                    })
-                    .border_1()
-                    .border_color(rgb(if exporting {
-                        theme::BORDER
-                    } else {
-                        theme::ACCENT
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.toggle_all_good(cx)
                     }))
-                    .when(!exporting, |this| {
-                        this.cursor_pointer()
-                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
-                    })
-                    .when(!exporting, |this| {
-                        this.on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_export(cx)),
-                        )
-                    })
                     .child(
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(if exporting {
-                                theme::MUTED
+                            .text_color(rgb(if all_good {
+                                theme::BAD
                             } else {
-                                theme::ACCENT
+                                theme::GOOD
                             }))
-                            .child(if exporting {
-                                "Экспорт…"
+                            .child(if all_good {
+                                "Снять все отметки"
                             } else {
-                                "Выгрузить датасет"
+                                "Отметить все «пиздато»"
                             }),
                     ),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(px(460.0))
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(export_color))
-                    .child(export_status),
             );
 
         div()
@@ -2538,6 +2535,179 @@ impl ReviewApp {
                     ),
             )
             .child(second_row)
+            .child(self.render_export_bar(cx))
+    }
+
+    /// Third toolbar row: destination, progress, cancel/export and the last
+    /// export message.
+    fn render_export_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let running = self.export.as_ref().is_some_and(|job| !job.finished);
+        let job = self.export.as_ref();
+        let total = job.map(|job| job.items.len()).unwrap_or(0);
+        let done = job.map(|job| job.index.min(total)).unwrap_or(0);
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            done as f32 / total as f32
+        };
+        let status = if let Some(job) = job {
+            job.status.clone()
+        } else if let Some(error) = self.export_error.as_ref() {
+            format!("Ошибка: {error}")
+        } else {
+            "Выгружаются только фото с отметкой «пиздато»".to_string()
+        };
+        let status_color = if self.export_error.is_some() {
+            theme::BAD
+        } else if job.is_some_and(|job| job.finished) {
+            if job.is_some_and(|job| job.cancelled) {
+                theme::HIGHLIGHT
+            } else {
+                theme::GOOD
+            }
+        } else {
+            theme::FAINT
+        };
+        let bar_color = if job.is_some_and(|job| job.cancelled) {
+            theme::HIGHLIGHT
+        } else if running {
+            theme::ACCENT
+        } else {
+            theme::GOOD
+        };
+
+        let mut row = div()
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .mt(px(8.0))
+            .child(section_label("ВЫГРУЗКА"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SOFT))
+                    .child(format!("Куда: {}", self.export_root.display())),
+            )
+            .child(
+                div()
+                    .id("choose-export-root")
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(rgb(theme::SURFACE_RAISED))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.choose_export_root(cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SOFT))
+                            .child("Выбрать…"),
+                    ),
+            );
+
+        if job.is_some() {
+            row = row
+                .child(
+                    div()
+                        .w(px(150.0))
+                        .flex_shrink_0()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgb(theme::BORDER))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(rgb(bar_color))
+                                .w(relative(fraction)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(88.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!("{done} / {total}")),
+                );
+        }
+
+        if running {
+            row = row.child(
+                div()
+                    .id("cancel-export")
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(11.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(rgb(theme::BAD_DARK))
+                    .border_1()
+                    .border_color(rgb(theme::BAD))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_export(cx)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::BAD))
+                            .child("Отмена"),
+                    ),
+            );
+        } else {
+            row = row.child(
+                div()
+                    .id("export-dataset")
+                    .flex_shrink_0()
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.0))
+                    .bg(rgb(theme::ACCENT_DARK))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_export(cx)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .child("Выгрузить датасет"),
+                    ),
+            );
+        }
+
+        row.child(
+            div()
+                .min_w_0()
+                .max_w(px(280.0))
+                .truncate()
+                .text_xs()
+                .text_color(rgb(status_color))
+                .child(status),
+        )
     }
 
     fn render_scrollbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {

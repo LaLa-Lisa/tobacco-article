@@ -42,9 +42,14 @@ the dataset and lets you add prompt or reference-box methods.
   of the dataset mask are painted on every baseline photo: weed only, tobacco
   only, both (default), or neither. Hiding tobacco also hides its boxes.
 - **Отметить все «пиздато»** sets the good verdict for every photograph in one
-  action and keeps the detection method already selected for each of them.
-- **Выгрузить датасет** starts the export described below; its progress and the
-  final directory are shown in the same toolbar row.
+  action and keeps the detection method already selected for each of them. When
+  every photograph is already marked good, the same button turns into **Снять
+  все отметки** and clears the verdicts instead.
+- The third toolbar row controls the export: **Куда:** shows the destination,
+  **Выбрать…** opens the native Windows folder dialog, the bar shows how many
+  photographs are already written, and **Отмена** stops a running export. The
+  path is remembered for the next launch; the last message and the final folder
+  stay visible after the export finishes.
 
 ### Detection results on the right
 
@@ -148,8 +153,18 @@ and do not stop the rest of the export. If a good photograph uses a SAM 3 method
 that has not been computed yet, the export pauses on that card, lets the worker
 finish it, and continues without blocking the window.
 
-The default export root is `dataset_review/exports`; it can be changed with
-`DATASET_REVIEW_EXPORTS` or `--exports`.
+The destination is chosen with **Выбрать…** in the third toolbar row: a native
+Windows folder dialog opens, and every run creates `export-<timestamp>` inside
+that folder. The chosen root is remembered in `state/export_root.txt` for the
+next launch; `DATASET_REVIEW_EXPORTS` and `--exports` take priority over it. The
+default root is `dataset_review/exports`.
+
+While the export runs, the same row shows a progress bar with `written / total`
+and a red **Отмена** button. Cancelling stops the job after the current
+photograph, writes the files already produced and still creates the manifest
+with `"cancelled": true`; its `images` count is the number that was actually
+written. Nothing is deleted, so the partial folder can be inspected or removed
+by hand.
 
 ## Page 2 — detection methods
 
@@ -200,6 +215,7 @@ Defaults are resolved relative to this package:
 | Detection methods | `state/methods.json` (git-ignored) |
 | Manual mask/box edits | `state/edits.json` (git-ignored) |
 | Edit masks and overlays | `state/edits` (git-ignored) |
+| Saved export root | `state/export_root.txt` (git-ignored) |
 | Dataset exports | `exports` (git-ignored) |
 | Result overlays | `state/masks` (git-ignored) |
 | SAM 3 worker log | `state/sam3_worker.log` (git-ignored) |
@@ -382,6 +398,7 @@ dataset_review/
     ├── dataset.rs        # image scan, state, run config, detection methods
     ├── edits.rs          # manual edit store, class masks and overlay cache
     ├── export.rs         # dataset export directories and manifests
+    ├── folder_picker.rs  # native Windows folder dialog for the export root
     ├── results.rs        # result keys, overlays, worker client, cache
     └── theme.rs          # colours
 ```
