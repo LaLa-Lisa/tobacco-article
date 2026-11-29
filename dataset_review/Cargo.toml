@@ -1,0 +1,9 @@
+[package]
+name = "dataset_review"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Dataset review desktop app (GPUI), starting from the hello-world window"
+
+[dependencies]
+gpui = "0.2"
