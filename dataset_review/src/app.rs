@@ -5,28 +5,42 @@
 //! mutually exclusive verdict checkboxes. Page 2 is the future conditions
 //! editor; for now it shows the run settings that the editor will operate on.
 
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::FutureExt;
 
 use gpui::{
     AnyImageCache, App, Asset as _, AssetLogger, ClickEvent, Context, Deferred, ElementId, Entity,
-    ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider, MouseButton,
-    MouseDownEvent, ObjectFit, Point, RenderImage, Resource, SharedString, UniformListScrollHandle,
-    Window, anchored, deferred, div, hash, image_cache, img, point, prelude::*, px, relative, rgb,
+    FocusHandle, ImageAssetLoader, ImageCache, ImageCacheError, ImageCacheItem, ImageCacheProvider,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point,
+    RenderImage, Resource, SharedString, UniformListScrollHandle, Window, anchored, canvas,
+    deferred, div, hash, image_cache, img, point, prelude::*, px, relative, rgb, rgba,
     uniform_list,
 };
 
-use crate::dataset::{self, Counts, ImageItem, ReviewStore, RunConditions, Variant, Verdict};
+use crate::dataset::{
+    self, Counts, DetectionMethod, ImageItem, MethodKind, MethodStore, ReferenceSample,
+    ReviewStore, RunConditions, Verdict,
+};
 use crate::theme;
 
 const FEED_WIDTH: f32 = 960.0;
+const SCROLLBAR_WIDTH: f32 = 10.0;
+const SCROLLBAR_GAP: f32 = 10.0;
 const ROW_HEIGHT: f32 = 372.0;
 const CARD_HEIGHT: f32 = 356.0;
 const IMAGE_CACHE_SIZE: usize = 24;
+const METHODS_CACHE_SIZE: usize = 32;
+const PREVIEW_WIDTH: f32 = 600.0;
+const PREVIEW_HEIGHT: f32 = 400.0;
+const PICKER_ROW_HEIGHT: f32 = 54.0;
+
+type Rect = (f32, f32, f32, f32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -40,6 +54,51 @@ struct OpenSelect {
     position: Point<gpui::Pixels>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputTarget {
+    NewMethodName,
+    NewMethodPrompt,
+    PickerSearch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewMethodKind {
+    Prompt,
+    ReferenceBox,
+}
+
+#[derive(Clone, Debug)]
+struct NewMethodDraft {
+    kind: NewMethodKind,
+    name: String,
+    prompt: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarDrag {
+    grab: f32,
+    thumb_height: f32,
+    track_height: f32,
+    max_offset: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrawBox {
+    start: [f32; 2],
+    current: [f32; 2],
+}
+
+#[derive(Clone, Debug)]
+struct ReferenceEditor {
+    method_id: String,
+    samples: Vec<ReferenceSample>,
+    current: usize,
+    picker_open: bool,
+    picker_query: String,
+    picker_selected: HashSet<usize>,
+    draw: Option<DrawBox>,
+}
+
 pub struct ReviewApp {
     images: Vec<ImageItem>,
     store: ReviewStore,
@@ -50,13 +109,24 @@ pub struct ReviewApp {
     page: Page,
     open_select: Option<OpenSelect>,
     scroll_handle: UniformListScrollHandle,
+    scrollbar_drag: Option<ScrollbarDrag>,
+    scrollbar_rect: Rc<Cell<Rect>>,
     load_error: Option<String>,
     save_error: Option<String>,
     conditions: RunConditions,
+    methods: MethodStore,
+    methods_path: PathBuf,
+    methods_error: Option<String>,
+    input_focus: FocusHandle,
+    active_input: Option<InputTarget>,
+    new_method: Option<NewMethodDraft>,
+    reference_editor: Option<ReferenceEditor>,
+    preview_rect: Rc<Cell<Rect>>,
+    picker_scroll: UniformListScrollHandle,
 }
 
 impl ReviewApp {
-    pub fn new(_cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let dataset_dir = dataset::default_dataset_dir();
         let dataset_dir = std::fs::canonicalize(&dataset_dir).unwrap_or(dataset_dir);
         let dataset_dir = PathBuf::from(
@@ -74,6 +144,10 @@ impl ReviewApp {
         let dataset_key = dataset_dir.display().to_string();
         let store = ReviewStore::load(&state_path, &dataset_key);
         let default_variant = dataset::default_variant_id();
+        let conditions = RunConditions::load();
+        let methods_path = dataset::default_methods_path();
+        let methods = MethodStore::load(&methods_path, &conditions);
+        let methods_error = methods.save(&methods_path).err();
 
         Self {
             images,
@@ -85,9 +159,20 @@ impl ReviewApp {
             page: Page::Review,
             open_select: None,
             scroll_handle: UniformListScrollHandle::new(),
+            scrollbar_drag: None,
+            scrollbar_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             load_error,
             save_error: None,
-            conditions: RunConditions::load(),
+            conditions,
+            methods,
+            methods_path,
+            methods_error,
+            input_focus: cx.focus_handle(),
+            active_input: None,
+            new_method: None,
+            reference_editor: None,
+            preview_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
+            picker_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -96,11 +181,30 @@ impl ReviewApp {
             .counts(self.images.iter().map(|item| item.name.as_str()))
     }
 
-    fn variant_usage(&self) -> Vec<(Variant, usize)> {
-        let mut usage: Vec<(Variant, usize)> = dataset::VARIANTS
+    fn method_label(&self, id: &str) -> (String, String) {
+        if let Some(method) = self.methods.method(id) {
+            return (method.name.clone(), method.hint());
+        }
+        if id == "original" {
+            return (
+                "Исходная маска".to_string(),
+                "Разметка исходного датасета без SAM 3".to_string(),
+            );
+        }
+        if let Some(variant) = dataset::VARIANTS.iter().find(|variant| variant.id == id) {
+            return (variant.title.to_string(), variant.hint.to_string());
+        }
+        (id.to_string(), "Способ больше не существует".to_string())
+    }
+
+    fn variant_usage(&self) -> Vec<(String, usize)> {
+        let mut usage: Vec<(String, String, usize)> = self
+            .methods
+            .methods
             .iter()
-            .map(|variant| (*variant, 0))
+            .map(|method| (method.id.clone(), method.name.clone(), 0))
             .collect();
+        usage.push(("original".to_string(), "Исходная маска".to_string(), 0));
 
         for image in &self.images {
             let Some(entry) = self.store.entry(&image.name) else {
@@ -109,15 +213,18 @@ impl ReviewApp {
             if !entry.verdict.is_reviewed() {
                 continue;
             }
-            if let Some((_, count)) = usage
-                .iter_mut()
-                .find(|(variant, _)| variant.id == entry.variant)
-            {
+            if let Some((_, _, count)) = usage.iter_mut().find(|(id, _, _)| id == &entry.variant) {
                 *count += 1;
+            } else {
+                let (name, _) = self.method_label(&entry.variant);
+                usage.push((entry.variant.clone(), name, 1));
             }
         }
 
         usage
+            .into_iter()
+            .map(|(_, name, count)| (name, count))
+            .collect()
     }
 
     fn persist(&mut self) {
@@ -125,7 +232,16 @@ impl ReviewApp {
         self.save_error = self.store.save(&self.state_path).err();
     }
 
+    fn persist_methods(&mut self) {
+        self.methods_error = self.methods.save(&self.methods_path).err();
+    }
+
     fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page != Page::Conditions {
+            self.reference_editor = None;
+            self.new_method = None;
+            self.active_input = None;
+        }
         self.page = page;
         self.open_select = None;
         cx.notify();
@@ -153,14 +269,9 @@ impl ReviewApp {
         cx.notify();
     }
 
-    fn choose_variant(
-        &mut self,
-        image_index: usize,
-        variant_id: &'static str,
-        cx: &mut Context<Self>,
-    ) {
+    fn choose_variant(&mut self, image_index: usize, variant_id: String, cx: &mut Context<Self>) {
         if let Some(name) = self.images.get(image_index).map(|item| item.name.clone()) {
-            self.store.set_variant(&name, variant_id);
+            self.store.set_variant(&name, &variant_id);
             self.persist();
         }
         self.open_select = None;
@@ -182,6 +293,497 @@ impl ReviewApp {
         let default_variant = self.default_variant.clone();
         self.store.set_verdict(&name, next, &default_variant);
         self.persist();
+        cx.notify();
+    }
+
+    fn scroll_metrics(&self) -> (f32, f32, f32) {
+        let state = self.scroll_handle.0.borrow();
+        let base = &state.base_handle;
+        let viewport = f32::from(base.bounds().size.height).max(1.0);
+        let max_offset = f32::from(base.max_offset().height).max(0.0);
+        let offset = (-f32::from(base.offset().y)).clamp(0.0, max_offset);
+        (viewport, max_offset, offset)
+    }
+
+    fn set_feed_offset(&self, offset: f32) {
+        let state = self.scroll_handle.0.borrow();
+        let max_offset = f32::from(state.base_handle.max_offset().height).max(0.0);
+        let offset = offset.clamp(0.0, max_offset);
+        state.base_handle.set_offset(point(px(0.0), px(-offset)));
+    }
+
+    fn scrollbar_track_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let (left, top, _, height) = self.scrollbar_rect.get();
+        let _ = left;
+        let (viewport, max_offset, _) = self.scroll_metrics();
+        let track_height = if height > 0.0 { height } else { viewport };
+        let thumb_height = self.scrollbar_thumb_height(viewport, max_offset, track_height);
+        let travel = (track_height - thumb_height).max(1.0);
+        let local = f32::from(event.position.y) - top;
+        let thumb_top = (local - thumb_height / 2.0).clamp(0.0, travel);
+        let offset = if max_offset > 0.0 {
+            thumb_top / travel * max_offset
+        } else {
+            0.0
+        };
+        self.set_feed_offset(offset);
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            grab: thumb_height / 2.0,
+            thumb_height,
+            track_height,
+            max_offset,
+        });
+        cx.notify();
+    }
+
+    fn scrollbar_thumb_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let (_, top, _, height) = self.scrollbar_rect.get();
+        let (viewport, max_offset, offset) = self.scroll_metrics();
+        let track_height = if height > 0.0 { height } else { viewport };
+        let thumb_height = self.scrollbar_thumb_height(viewport, max_offset, track_height);
+        let travel = (track_height - thumb_height).max(1.0);
+        let thumb_top = if max_offset > 0.0 {
+            offset / max_offset * travel
+        } else {
+            0.0
+        };
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            grab: f32::from(event.position.y) - (top + thumb_top),
+            thumb_height,
+            track_height,
+            max_offset,
+        });
+        cx.notify();
+    }
+
+    fn scrollbar_thumb_height(&self, viewport: f32, max_offset: f32, track_height: f32) -> f32 {
+        if max_offset <= 0.0 || viewport <= 0.0 || track_height <= 0.0 {
+            return track_height.max(0.0);
+        }
+        let content = viewport + max_offset;
+        (track_height * viewport / content)
+            .clamp(32.0, track_height)
+            .min(track_height)
+    }
+
+    fn update_scrollbar_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        let (_, top, _, _) = self.scrollbar_rect.get();
+        let local = f32::from(event.position.y) - top;
+        let travel = (drag.track_height - drag.thumb_height).max(1.0);
+        let thumb_top = (local - drag.grab).clamp(0.0, travel);
+        let offset = if drag.max_offset > 0.0 {
+            thumb_top / travel * drag.max_offset
+        } else {
+            0.0
+        };
+        self.set_feed_offset(offset);
+        cx.notify();
+    }
+
+    fn input_buffer_mut(&mut self, target: InputTarget) -> Option<&mut String> {
+        match target {
+            InputTarget::NewMethodName => self.new_method.as_mut().map(|draft| &mut draft.name),
+            InputTarget::NewMethodPrompt => self.new_method.as_mut().map(|draft| &mut draft.prompt),
+            InputTarget::PickerSearch => self
+                .reference_editor
+                .as_mut()
+                .map(|editor| &mut editor.picker_query),
+        }
+    }
+
+    fn on_input_key(
+        &mut self,
+        target: InputTarget,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                if let Some(buffer) = self.input_buffer_mut(target) {
+                    buffer.pop();
+                }
+                cx.notify();
+                return;
+            }
+            "escape" => {
+                if target == InputTarget::PickerSearch {
+                    self.close_picker(window, cx);
+                } else {
+                    self.close_new_method(cx);
+                }
+                return;
+            }
+            "enter" => {
+                match target {
+                    InputTarget::NewMethodName => {
+                        let is_reference = self
+                            .new_method
+                            .as_ref()
+                            .is_some_and(|draft| draft.kind == NewMethodKind::ReferenceBox);
+                        if is_reference {
+                            self.submit_new_method(window, cx);
+                        } else {
+                            self.active_input = Some(InputTarget::NewMethodPrompt);
+                            window.focus(&self.input_focus);
+                            cx.notify();
+                        }
+                    }
+                    InputTarget::NewMethodPrompt => self.submit_new_method(window, cx),
+                    InputTarget::PickerSearch => {}
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let modifiers = &event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform {
+            return;
+        }
+        // Synthetic key events on Windows sometimes carry the printable key only
+        // in `key`, with an empty `key_char`; fall back to it for ASCII input.
+        let text = event
+            .keystroke
+            .key_char
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .or_else(|| {
+                let key = event.keystroke.key.as_str();
+                if key == "space" {
+                    Some(" ")
+                } else if key.chars().count() == 1
+                    && key.chars().all(|character| !character.is_control())
+                {
+                    Some(key)
+                } else {
+                    None
+                }
+            });
+        let Some(text) = text else {
+            return;
+        };
+        if text.chars().any(char::is_control) {
+            return;
+        }
+        if let Some(buffer) = self.input_buffer_mut(target)
+            && buffer.chars().count() < 120
+        {
+            buffer.push_str(text);
+        }
+        cx.notify();
+    }
+
+    fn open_new_method(
+        &mut self,
+        kind: NewMethodKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (name, prompt) = match kind {
+            NewMethodKind::Prompt => ("tobacco plant".to_string(), "tobacco plant".to_string()),
+            NewMethodKind::ReferenceBox => ("Reference box".to_string(), String::new()),
+        };
+        self.new_method = Some(NewMethodDraft { kind, name, prompt });
+        self.active_input = Some(InputTarget::NewMethodName);
+        window.focus(&self.input_focus);
+        cx.notify();
+    }
+
+    fn close_new_method(&mut self, cx: &mut Context<Self>) {
+        self.new_method = None;
+        self.active_input = None;
+        cx.notify();
+    }
+
+    fn set_new_method_kind(
+        &mut self,
+        kind: NewMethodKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.new_method.as_mut() else {
+            return;
+        };
+        draft.kind = kind;
+        match kind {
+            NewMethodKind::Prompt => {
+                if draft.prompt.trim().is_empty() {
+                    draft.prompt = "tobacco plant".to_string();
+                }
+                if draft.name.trim().is_empty() || draft.name == "Reference box" {
+                    draft.name = draft.prompt.clone();
+                }
+            }
+            NewMethodKind::ReferenceBox => {
+                if draft.name.trim().is_empty() || draft.name == "tobacco plant" {
+                    draft.name = "Reference box".to_string();
+                }
+            }
+        }
+        self.active_input = Some(InputTarget::NewMethodName);
+        window.focus(&self.input_focus);
+        cx.notify();
+    }
+
+    fn submit_new_method(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.new_method.clone() else {
+            return;
+        };
+        let prompt = draft.prompt.trim().to_string();
+        let name = draft.name.trim().to_string();
+        if draft.kind == NewMethodKind::Prompt && prompt.is_empty() {
+            self.active_input = Some(InputTarget::NewMethodPrompt);
+            window.focus(&self.input_focus);
+            cx.notify();
+            return;
+        }
+
+        match draft.kind {
+            NewMethodKind::Prompt => {
+                self.methods.add_prompt(Some(name), prompt);
+                self.new_method = None;
+                self.active_input = None;
+                self.persist_methods();
+                cx.notify();
+            }
+            NewMethodKind::ReferenceBox => {
+                let id = self.methods.add_reference(Some(name));
+                self.new_method = None;
+                self.persist_methods();
+                self.open_reference_editor(&id, window, cx);
+            }
+        }
+    }
+
+    fn open_reference_editor(
+        &mut self,
+        method_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(method) = self.methods.method(method_id) else {
+            return;
+        };
+        let samples = method.samples.clone();
+        let picker_open = samples.is_empty();
+        self.reference_editor = Some(ReferenceEditor {
+            method_id: method_id.to_string(),
+            samples,
+            current: 0,
+            picker_open,
+            picker_query: String::new(),
+            picker_selected: HashSet::new(),
+            draw: None,
+        });
+        self.picker_scroll = UniformListScrollHandle::new();
+        self.active_input = picker_open.then_some(InputTarget::PickerSearch);
+        if picker_open {
+            window.focus(&self.input_focus);
+        }
+        cx.notify();
+    }
+
+    fn close_reference_editor(&mut self, cx: &mut Context<Self>) {
+        self.reference_editor = None;
+        self.active_input = None;
+        cx.notify();
+    }
+
+    fn save_reference_samples(&mut self) {
+        let Some(editor) = self.reference_editor.as_ref() else {
+            return;
+        };
+        let id = editor.method_id.clone();
+        let samples = editor.samples.clone();
+        if let Some(method) = self.methods.method_mut(&id) {
+            method.samples = samples;
+        }
+        self.persist_methods();
+    }
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.reference_editor.as_mut() {
+            editor.picker_open = true;
+            editor.picker_query.clear();
+            editor.picker_selected.clear();
+        }
+        self.picker_scroll = UniformListScrollHandle::new();
+        self.active_input = Some(InputTarget::PickerSearch);
+        window.focus(&self.input_focus);
+        cx.notify();
+    }
+
+    fn close_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.reference_editor.as_mut() {
+            editor.picker_open = false;
+            editor.picker_selected.clear();
+        }
+        self.active_input = None;
+        cx.notify();
+    }
+
+    fn toggle_picker_selection(&mut self, image_index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.reference_editor.as_mut()
+            && !editor.picker_selected.remove(&image_index)
+        {
+            editor.picker_selected.insert(image_index);
+        }
+        cx.notify();
+    }
+
+    fn add_picker_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.reference_editor.as_ref() else {
+            return;
+        };
+        let mut selected: Vec<usize> = editor.picker_selected.iter().copied().collect();
+        selected.sort_unstable();
+        if selected.is_empty() {
+            return;
+        }
+
+        let names: Vec<String> = selected
+            .iter()
+            .filter_map(|index| self.images.get(*index).map(|image| image.name.clone()))
+            .collect();
+        let Some(editor) = self.reference_editor.as_mut() else {
+            return;
+        };
+
+        let mut first_new = None;
+        for name in names {
+            if editor.samples.iter().any(|sample| sample.image == name) {
+                continue;
+            }
+            let path = self.dataset_dir.join(&name);
+            let image_size = image::image_dimensions(&path)
+                .map(|(width, height)| [width, height])
+                .unwrap_or([0, 0]);
+            if first_new.is_none() {
+                first_new = Some(editor.samples.len());
+            }
+            editor.samples.push(ReferenceSample {
+                image: name,
+                image_size,
+                box_xywh: None,
+            });
+        }
+
+        editor.picker_open = false;
+        editor.picker_selected.clear();
+        if let Some(index) = first_new {
+            editor.current = index;
+        }
+        self.active_input = None;
+        self.save_reference_samples();
+        cx.notify();
+    }
+
+    fn remove_reference_sample(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.reference_editor.as_mut() else {
+            return;
+        };
+        if index >= editor.samples.len() {
+            return;
+        }
+        editor.samples.remove(index);
+        if editor.samples.is_empty() {
+            editor.current = 0;
+        } else if editor.current >= editor.samples.len() {
+            editor.current = editor.samples.len() - 1;
+        }
+        self.save_reference_samples();
+        cx.notify();
+    }
+
+    fn select_reference_sample(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(editor) = self.reference_editor.as_mut()
+            && index < editor.samples.len()
+        {
+            editor.current = index;
+            editor.draw = None;
+        }
+        cx.notify();
+    }
+
+    fn clear_reference_box(&mut self, cx: &mut Context<Self>) {
+        let current = self.reference_editor.as_mut().map(|editor| {
+            if let Some(sample) = editor.samples.get_mut(editor.current) {
+                sample.box_xywh = None;
+            }
+            editor.current
+        });
+        let _ = current;
+        self.save_reference_samples();
+        cx.notify();
+    }
+
+    fn preview_norm(&self, position: Point<gpui::Pixels>) -> Option<[f32; 2]> {
+        let editor = self.reference_editor.as_ref()?;
+        let sample = editor.samples.get(editor.current)?;
+        let (left, top, width, height) = fit_rect(PREVIEW_WIDTH, PREVIEW_HEIGHT, sample.image_size);
+        let (origin_x, origin_y, _, _) = self.preview_rect.get();
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let x = (f32::from(position.x) - origin_x - left) / width;
+        let y = (f32::from(position.y) - origin_y - top) / height;
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return None;
+        }
+        Some([x, y])
+    }
+
+    fn preview_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let Some(point) = self.preview_norm(event.position) else {
+            return;
+        };
+        if let Some(editor) = self.reference_editor.as_mut() {
+            editor.draw = Some(DrawBox {
+                start: point,
+                current: point,
+            });
+        }
+        cx.notify();
+    }
+
+    fn preview_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(point) = self.preview_norm(event.position) else {
+            return;
+        };
+        if let Some(editor) = self.reference_editor.as_mut()
+            && let Some(draw) = editor.draw.as_mut()
+        {
+            draw.current = point;
+        }
+        cx.notify();
+    }
+
+    fn preview_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let point = self.preview_norm(event.position);
+        let Some(editor) = self.reference_editor.as_mut() else {
+            return;
+        };
+        let Some(draw) = editor.draw.take() else {
+            return;
+        };
+        let current = point.unwrap_or(draw.current);
+        let left = draw.start[0].min(current[0]);
+        let top = draw.start[1].min(current[1]);
+        let width = (draw.start[0] - current[0]).abs();
+        let height = (draw.start[1] - current[1]).abs();
+        if width >= 0.005 && height >= 0.005 {
+            if let Some(sample) = editor.samples.get_mut(editor.current) {
+                sample.box_xywh = Some([left, top, width, height]);
+            }
+            self.save_reference_samples();
+        }
         cx.notify();
     }
 
@@ -340,20 +942,23 @@ impl ReviewApp {
                     };
 
                     let variant_id = this.store.variant_for(&item.name, &this.default_variant);
-                    let variant = dataset::variant_by_id(&variant_id);
+                    let (title, hint) = this.method_label(&variant_id);
                     let verdict = this.store.verdict_for(&item.name);
 
                     rows.push(render_row(
                         index,
                         SharedString::from(item.name.clone()),
                         item.path.clone(),
-                        variant,
+                        title,
+                        hint,
                         verdict,
                         cx,
                     ));
                 }
                 rows
             });
+
+            let scrollbar = self.render_scrollbar(cx);
 
             return div()
                 .flex_1()
@@ -364,17 +969,32 @@ impl ReviewApp {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(FEED_WIDTH))
+                        .max_w(px(FEED_WIDTH + SCROLLBAR_WIDTH + SCROLLBAR_GAP))
                         .h_full()
                         .min_h_0()
+                        .flex()
+                        .justify_center()
                         .child(
-                            image_cache(simple_lru_cache("review-image-cache", IMAGE_CACHE_SIZE))
+                            div().w(px(FEED_WIDTH)).h_full().min_h_0().child(
+                                image_cache(simple_lru_cache(
+                                    "review-image-cache",
+                                    IMAGE_CACHE_SIZE,
+                                ))
                                 .size_full()
                                 .child(
                                     uniform_list("review-list", count, processor)
                                         .size_full()
                                         .track_scroll(self.scroll_handle.clone()),
                                 ),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .w(px(SCROLLBAR_WIDTH))
+                                .flex_shrink_0()
+                                .h_full()
+                                .ml(px(SCROLLBAR_GAP))
+                                .child(scrollbar),
                         ),
                 );
         };
@@ -387,6 +1007,89 @@ impl ReviewApp {
             .items_center()
             .justify_center()
             .child(self.render_error(&error))
+    }
+
+    fn render_scrollbar(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (viewport, real_max, offset) = self.scroll_metrics();
+        let estimated_viewport = 700.0;
+        let viewport = if viewport > 1.0 {
+            viewport
+        } else {
+            estimated_viewport
+        };
+        let max_offset = if real_max > 0.0 {
+            real_max
+        } else {
+            (self.images.len() as f32 * ROW_HEIGHT - viewport).max(0.0)
+        };
+        let thumb_height = self.scrollbar_thumb_height(viewport, max_offset, viewport);
+        let travel = (viewport - thumb_height).max(1.0);
+        let thumb_top = if max_offset > 0.0 {
+            offset / max_offset * travel
+        } else {
+            0.0
+        };
+        let dragging = self.scrollbar_drag.is_some();
+        let rect = self.scrollbar_rect.clone();
+        let thumb_color = if dragging {
+            theme::ACCENT
+        } else {
+            theme::FAINT
+        };
+
+        div()
+            .id(ElementId::Name("feed-scroll-track".into()))
+            .w_full()
+            .h_full()
+            .rounded_full()
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.scrollbar_track_down(event, cx)
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        rect.set((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        ));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name("feed-scroll-thumb".into()))
+                    .absolute()
+                    .top(px(thumb_top))
+                    .left(px(0.0))
+                    .w_full()
+                    .h(px(thumb_height))
+                    .rounded_full()
+                    .bg(rgb(thumb_color))
+                    .hover(|this| this.bg(rgb(theme::TEXT_SOFT)))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.scrollbar_thumb_down(event, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_error(&self, error: &str) -> gpui::Div {
@@ -441,14 +1144,22 @@ impl ReviewApp {
     }
 
     fn render_footer(&self) -> gpui::Div {
-        let status = match &self.save_error {
-            Some(error) => div()
+        let status = match (&self.save_error, &self.methods_error) {
+            (Some(error), _) => div()
                 .text_color(rgb(theme::BAD))
-                .child(format!("Ошибка сохранения: {error}"))
+                .child(format!("Ошибка проверок: {error}"))
                 .into_any_element(),
-            None => div()
+            (None, Some(error)) => div()
+                .text_color(rgb(theme::BAD))
+                .child(format!("Ошибка способов: {error}"))
+                .into_any_element(),
+            (None, None) => div()
                 .text_color(rgb(theme::FAINT))
-                .child(format!("Автосохранение · {}", short_path(&self.state_path)))
+                .child(format!(
+                    "Автосохранение · {} · {}",
+                    short_path(&self.state_path),
+                    short_path(&self.methods_path)
+                ))
                 .into_any_element(),
         };
 
@@ -475,15 +1186,45 @@ impl ReviewApp {
             .child(status)
     }
 
-    fn render_conditions(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_conditions(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let body = if self.reference_editor.is_some() {
+            self.render_reference_editor(cx).into_any_element()
+        } else {
+            self.render_methods_page(cx)
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                image_cache(simple_lru_cache("methods-image-cache", METHODS_CACHE_SIZE))
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_methods_page(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let methods = self.methods.methods.clone();
         let counts = self.counts();
         let usage = self.variant_usage();
         let conditions = self.conditions.clone();
-        let prompt_title = conditions
+        let prompt_mode = conditions
             .prompt_mode
             .as_deref()
-            .map(|mode| dataset::variant_by_id(mode).title.to_string())
+            .map(|mode| {
+                let (name, _) = self.method_label(mode);
+                name
+            })
             .unwrap_or_else(|| "—".to_string());
+
+        let mut cards = div().flex().flex_col().gap(px(10.0));
+        for method in &methods {
+            cards = cards.child(self.render_method_card(method, cx));
+        }
 
         div()
             .flex_1()
@@ -495,7 +1236,7 @@ impl ReviewApp {
                 div().w_full().flex().justify_center().child(
                     div()
                         .w_full()
-                        .max_w(px(FEED_WIDTH))
+                        .max_w(px(980.0))
                         .px(px(24.0))
                         .py(px(24.0))
                         .flex()
@@ -504,125 +1245,214 @@ impl ReviewApp {
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                                .items_end()
+                                .justify_between()
+                                .gap(px(16.0))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::ACCENT))
-                                        .child("ВТОРОЙ ЭКРАН"),
-                                )
-                                .child(
-                                    div()
-                                        .text_2xl()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(rgb(theme::TEXT))
-                                        .child("Условия выделения"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(theme::MUTED))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
                                         .child(
-                                            "Здесь появится редактор условий. Пока экран показывает \
-                                             настройки текущего прогона разметки.",
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::ACCENT))
+                                                .child("ВТОРОЙ ЭКРАН"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_2xl()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::TEXT))
+                                                .child("Способы детекции табака"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(theme::MUTED))
+                                                .child(
+                                                    "Список способов, которыми выделяется табак. \
+                                                     Промпт задаёт текст для SAM 3, reference box \
+                                                     использует ваши изображения и нарисованные \
+                                                     боксы-образцы.",
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("add-method")
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .px(px(14.0))
+                                        .py(px(9.0))
+                                        .rounded(px(9.0))
+                                        .bg(rgb(theme::ACCENT))
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(rgb(theme::GOOD)))
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.open_new_method(
+                                                    NewMethodKind::Prompt,
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(theme::BG_DEEP))
+                                                .child("+"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::BG_DEEP))
+                                                .child("Добавить способ"),
                                         ),
                                 ),
                         )
                         .child(
                             div()
-                                .p(px(16.0))
-                                .rounded(px(14.0))
+                                .p(px(13.0))
+                                .rounded(px(11.0))
                                 .bg(rgb(theme::SURFACE))
                                 .border_1()
                                 .border_color(rgb(theme::BORDER))
                                 .flex()
-                                .flex_col()
-                                .gap(px(14.0))
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgb(if conditions.available {
+                                            theme::ACCENT_DARK
+                                        } else {
+                                            theme::BAD_DARK
+                                        }))
+                                        .text_xs()
+                                        .text_color(rgb(if conditions.available {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::BAD
+                                        }))
+                                        .child(if conditions.available {
+                                            "config.json найден"
+                                        } else {
+                                            "config.json не найден"
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::TEXT_SOFT))
+                                                .child(format!(
+                                                    "Текущий прогон: {prompt_mode} · уверенность {} · {} px",
+                                                    conditions
+                                                        .confidence
+                                                        .map(|value| format!("{value:.2}"))
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                    conditions
+                                                        .resolution
+                                                        .map(|value| value.to_string())
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(theme::FAINT))
+                                                .child(format!(
+                                                    "Сорняк: {} · чекпоинт: {}",
+                                                    conditions
+                                                        .weed_prompt
+                                                        .clone()
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                    conditions
+                                                        .checkpoint
+                                                        .clone()
+                                                        .unwrap_or_else(|| "—".to_string()),
+                                                )),
+                                        ),
+                                )
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::FAINT))
+                                        .child(tail_path(&conditions.path, 3)),
+                                ),
+                        )
+                        .child(cards)
+                        .child(
+                            div()
+                                .id("add-method-card")
+                                .p(px(16.0))
+                                .rounded(px(12.0))
+                                .border_1()
+                                .border_dashed()
+                                .border_color(rgb(theme::BORDER))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .hover(|this| this.bg(rgb(theme::SURFACE)))
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        this.open_new_method(
+                                            NewMethodKind::ReferenceBox,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .size(px(32.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(theme::SURFACE_RAISED))
+                                        .flex()
                                         .items_center()
-                                        .justify_between()
+                                        .justify_center()
+                                        .text_lg()
+                                        .text_color(rgb(theme::ACCENT))
+                                        .child("+"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
                                         .child(
                                             div()
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT))
-                                                .child("Текущий прогон псевдоразметки"),
+                                                .child("Добавить ещё один способ"),
                                         )
                                         .child(
                                             div()
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded_full()
-                                                .bg(rgb(if conditions.available {
-                                                    theme::ACCENT_DARK
-                                                } else {
-                                                    theme::BAD_DARK
-                                                }))
                                                 .text_xs()
-                                                .text_color(rgb(if conditions.available {
-                                                    theme::ACCENT
-                                                } else {
-                                                    theme::BAD
-                                                }))
-                                                .child(if conditions.available {
-                                                    "config.json найден"
-                                                } else {
-                                                    "config.json не найден"
-                                                }),
+                                                .text_color(rgb(theme::MUTED))
+                                                .child(
+                                                    "Новый текстовый промпт или reference box \
+                                                     с ручной разметкой боксов.",
+                                                ),
                                         ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(12.0))
-                                        .child(field(
-                                            "Способ детекции",
-                                            prompt_title,
-                                            conditions
-                                                .prompt_mode
-                                                .clone()
-                                                .unwrap_or_else(|| "tobacco_prompt_mode".to_string()),
-                                        ))
-                                        .child(field(
-                                            "Уверенность",
-                                            conditions
-                                                .confidence
-                                                .map(|value| format!("{value:.2}"))
-                                                .unwrap_or_else(|| "—".to_string()),
-                                            "confidence",
-                                        ))
-                                        .child(field(
-                                            "Разрешение",
-                                            conditions
-                                                .resolution
-                                                .map(|value| format!("{value} px"))
-                                                .unwrap_or_else(|| "—".to_string()),
-                                            "resolution",
-                                        ))
-                                        .child(field(
-                                            "Промпт сорняка",
-                                            conditions
-                                                .weed_prompt
-                                                .clone()
-                                                .unwrap_or_else(|| "—".to_string()),
-                                            "weed_prompt",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgb(theme::FAINT))
-                                        .child(format!(
-                                            "Чекпоинт: {} · {}",
-                                            conditions
-                                                .checkpoint
-                                                .clone()
-                                                .unwrap_or_else(|| "—".to_string()),
-                                            tail_path(&conditions.path, 4),
-                                        )),
+                                ),
                         )
                         .child(
                             div()
@@ -666,10 +1496,8 @@ impl ReviewApp {
                                 )
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(8.0))
-                                        .children(usage.into_iter().map(|(variant, count)| {
+                                        .flex().flex_wrap().gap(px(8.0))
+                                        .children(usage.into_iter().map(|(name, count)| {
                                             div()
                                                 .px(px(9.0))
                                                 .py(px(4.0))
@@ -679,60 +1507,1164 @@ impl ReviewApp {
                                                 .border_color(rgb(theme::BORDER_SOFT))
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_SOFT))
-                                                .child(format!("{} · {count}", variant.title))
+                                                .child(format!("{name} · {count}"))
                                         })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .p(px(18.0))
-                                .rounded(px(14.0))
-                                .border_1()
-                                .border_dashed()
-                                .border_color(rgb(theme::BORDER))
-                                .flex()
-                                .items_center()
-                                .gap(px(16.0))
-                                .child(
-                                    div()
-                                        .size(px(38.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(10.0))
-                                        .bg(rgb(theme::SURFACE_RAISED))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_lg()
-                                        .text_color(rgb(theme::MUTED))
-                                        .child("✎"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(theme::TEXT))
-                                                .child("Редактор условий — следующий шаг"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(rgb(theme::MUTED))
-                                                .child(
-                                                    "Опишите, какие условия нужно менять и как они \
-                                                     должны влиять на выделение, — форма появится здесь.",
-                                                ),
-                                        ),
                                 ),
                         ),
                 ),
             )
-            )
             .into_any_element()
+    }
+
+    fn render_method_card(&self, method: &DetectionMethod, cx: &mut Context<Self>) -> gpui::Div {
+        let (symbol, color, background) = match method.kind {
+            MethodKind::Prompt => ("Aa", theme::ACCENT, theme::ACCENT_DARK),
+            MethodKind::ReferenceBox => ("▭", theme::GOOD, theme::GOOD_DARK),
+            MethodKind::YoloBoxes => ("Y", theme::TEXT_SOFT, theme::BORDER_SOFT),
+        };
+
+        let details = match method.kind {
+            MethodKind::Prompt => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(chip("SAM 3"))
+                .child(chip(format!(
+                    "промпт «{}»",
+                    method.prompt.as_deref().unwrap_or("tobacco plant")
+                )))
+                .into_any_element(),
+            MethodKind::ReferenceBox => {
+                if method.samples.is_empty() {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(chip("Изображения не выбраны"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child("Настройте способ, чтобы добавить боксы-образцы."),
+                        )
+                        .into_any_element()
+                } else {
+                    let mut thumbs = div().flex().gap(px(8.0));
+                    for sample in method.samples.iter().take(4) {
+                        thumbs = thumbs.child(sample_thumb(&self.dataset_dir, sample, 84.0, 62.0));
+                    }
+                    let boxes = method
+                        .samples
+                        .iter()
+                        .filter(|sample| sample.box_xywh.is_some())
+                        .count();
+                    thumbs
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::TEXT_SOFT))
+                                        .child(format!("{} изображ.", method.samples.len())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child(format!("{boxes} с боксом")),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            }
+            MethodKind::YoloBoxes => {
+                let mut row = div().flex().flex_wrap().gap(px(6.0)).child(chip("авто"));
+                if let Some(yolo) = method.yolo.as_ref() {
+                    row = row
+                        .child(chip(format!("{} бокс(ов)", yolo.count)))
+                        .child(chip(format!("seed {}", yolo.seed)))
+                        .child(chip(format!("класс {}", yolo.class_id)))
+                        .child(chip(tail_path(Path::new(&yolo.dataset), 2)));
+                }
+                row.into_any_element()
+            }
+        };
+
+        let method_id = method.id.clone();
+        let mut actions = div().flex().items_center().gap(px(6.0));
+        if method.kind == MethodKind::ReferenceBox {
+            let id = method_id.clone();
+            actions = actions.child(
+                div()
+                    .id(ElementId::Name(format!("configure-{id}").into()))
+                    .px(px(11.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(theme::ACCENT_DARK))
+                    .border_1()
+                    .border_color(rgb(theme::ACCENT))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_reference_editor(&id, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::ACCENT))
+                            .child("Настроить"),
+                    ),
+            );
+        }
+        let remove_id = method_id.clone();
+        actions = actions.child(
+            div()
+                .id(ElementId::Name(format!("remove-{remove_id}").into()))
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .hover(|this| this.bg(rgb(theme::BAD_DARK)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.remove_method(&remove_id, cx)
+                }))
+                .child(div().text_xs().text_color(rgb(theme::BAD)).child("Удалить")),
+        );
+
+        div()
+            .p(px(16.0))
+            .rounded(px(12.0))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .items_start()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .size(px(42.0))
+                    .flex_shrink_0()
+                    .rounded(px(10.0))
+                    .bg(rgb(background))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_base()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(color))
+                    .child(symbol),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .truncate()
+                                    .child(method.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(rgb(theme::BG_DEEP))
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(method.kind.id()),
+                            ),
+                    )
+                    .child(details)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::FAINT))
+                            .child(method.hint()),
+                    ),
+            )
+            .child(actions)
+    }
+
+    fn remove_method(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.methods.remove(id) {
+            if self
+                .reference_editor
+                .as_ref()
+                .is_some_and(|editor| editor.method_id == id)
+            {
+                self.reference_editor = None;
+            }
+            self.persist_methods();
+        }
+        cx.notify();
+    }
+
+    fn render_reference_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(editor) = self.reference_editor.clone() else {
+            return div();
+        };
+        let method_name = self
+            .methods
+            .method(&editor.method_id)
+            .map(|method| method.name.clone())
+            .unwrap_or_else(|| "Reference box".to_string());
+
+        let left = if editor.picker_open {
+            self.render_picker(&editor, cx)
+        } else {
+            self.render_sample_list(&editor, cx)
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(20.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("reference-back")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.close_reference_editor(cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .child("← К способам"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child(format!("Reference box · {method_name}")),
+                            )
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                                "Выберите одну или несколько картинок и нарисуйте \
+                                         бокс-образец табака на каждой.",
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("reference-add-images")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::ACCENT_DARK))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child("+ Добавить изображения"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("reference-done")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::SURFACE_RAISED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.close_reference_editor(cx)
+                            }))
+                            .child(div().text_xs().text_color(rgb(theme::TEXT)).child("Готово")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .gap(px(16.0))
+                    .p(px(18.0))
+                    .child(left)
+                    .child(self.render_reference_preview(&editor, cx)),
+            )
+    }
+
+    fn render_sample_list(
+        &mut self,
+        editor: &ReferenceEditor,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut rows = div().flex().flex_col().gap(px(6.0));
+        for (index, sample) in editor.samples.iter().enumerate() {
+            let selected = index == editor.current;
+            let sample_index = index;
+            let remove_index = index;
+            rows = rows.child(
+                div()
+                    .id(ElementId::Name(format!("reference-sample-{index}").into()))
+                    .p(px(7.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(selected, |this| {
+                        this.bg(rgb(theme::SURFACE_RAISED))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT))
+                    })
+                    .when(!selected, |this| {
+                        this.border_1().border_color(rgb(theme::BORDER_SOFT))
+                    })
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_reference_sample(sample_index, cx)
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(sample_thumb(&self.dataset_dir, sample, 64.0, 48.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT))
+                                    .truncate()
+                                    .child(sample.image.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(if sample.box_xywh.is_some() {
+                                        theme::ACCENT
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .child(if sample.box_xywh.is_some() {
+                                        "бокс задан"
+                                    } else {
+                                        "бокс не нарисован"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("remove-sample-{remove_index}").into(),
+                            ))
+                            .size(px(22.0))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::BAD_DARK)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.remove_reference_sample(remove_index, cx)
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child("×"),
+                    ),
+            );
+        }
+
+        div()
+            .w(px(300.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .rounded(px(12.0))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!("Изображения · {}", editor.samples.len())),
+                    )
+                    .child(div().text_xs().text_color(rgb(theme::FAINT)).child(format!(
+                                "{} с боксом",
+                                editor
+                                    .samples
+                                    .iter()
+                                    .filter(|sample| sample.box_xywh.is_some())
+                                    .count()
+                            ))),
+            )
+            .child(if editor.samples.is_empty() {
+                div()
+                    .flex_1()
+                    .p(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(theme::MUTED))
+                    .child("Добавьте изображения, чтобы нарисовать бокс.")
+                    .into_any_element()
+            } else {
+                div()
+                    .id("sample-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(8.0))
+                    .overflow_y_scroll()
+                    .child(rows)
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .child(
+                        div()
+                            .id("sample-add-images")
+                            .w_full()
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(theme::SURFACE_RAISED))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_picker(window, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("Выбрать изображения"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_picker(&mut self, editor: &ReferenceEditor, cx: &mut Context<Self>) -> gpui::Div {
+        let filtered = Arc::new(self.filtered_image_indices(&editor.picker_query));
+        let count = filtered.len();
+        let selected_count = editor.picker_selected.len();
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut rows = Vec::with_capacity(range.end.saturating_sub(range.start));
+            for row_index in range {
+                let Some(image_index) = filtered.get(row_index).copied() else {
+                    continue;
+                };
+                let Some(image) = this.images.get(image_index) else {
+                    continue;
+                };
+                let selected = this
+                    .reference_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.picker_selected.contains(&image_index));
+                rows.push(render_picker_row(
+                    image_index,
+                    image.name.clone(),
+                    image.path.clone(),
+                    selected,
+                    cx,
+                ));
+            }
+            rows
+        });
+
+        div()
+            .w(px(300.0))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .rounded(px(12.0))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_SOFT))
+                                    .child("Выбор изображений"),
+                            )
+                            .child(
+                                div()
+                                    .id("picker-cancel")
+                                    .px(px(6.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .hover(|this| this.text_color(rgb(theme::TEXT)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_picker(window, cx)
+                                    }))
+                                    .child("Отмена"),
+                            ),
+                    )
+                    .child(self.text_field(
+                        InputTarget::PickerSearch,
+                        "Поиск",
+                        &editor.picker_query,
+                        "часть имени файла",
+                        cx,
+                    )),
+            )
+            .child(
+                div().flex_1().min_h_0().child(
+                    uniform_list("reference-picker", count, processor)
+                        .size_full()
+                        .track_scroll(self.picker_scroll.clone()),
+                ),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!("Найдено {count} · выбрано {selected_count}")),
+                    )
+                    .child(
+                        div()
+                            .id("picker-add")
+                            .w_full()
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(if selected_count > 0 {
+                                theme::ACCENT
+                            } else {
+                                theme::SURFACE_RAISED
+                            }))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_picker_selection(cx)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if selected_count > 0 {
+                                        theme::BG_DEEP
+                                    } else {
+                                        theme::MUTED
+                                    }))
+                                    .child(format!("Добавить ({selected_count})")),
+                            ),
+                    ),
+            )
+    }
+
+    fn filtered_image_indices(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        self.images
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| query.is_empty() || image.name.to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn render_reference_preview(
+        &mut self,
+        editor: &ReferenceEditor,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(sample) = editor.samples.get(editor.current) else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded(px(12.0))
+                .border_1()
+                .border_dashed()
+                .border_color(rgb(theme::BORDER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(theme::MUTED))
+                        .child("Выберите изображения слева, затем нарисуйте бокс."),
+                );
+        };
+
+        let path = sample.path(&self.dataset_dir);
+        let (left, top, width, height) = fit_rect(PREVIEW_WIDTH, PREVIEW_HEIGHT, sample.image_size);
+        let rect = self.preview_rect.clone();
+
+        let mut picture = div()
+            .relative()
+            .w(px(PREVIEW_WIDTH))
+            .h(px(PREVIEW_HEIGHT))
+            .flex_shrink_0()
+            .rounded(px(12.0))
+            .bg(rgb(theme::BG_DEEP))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .overflow_hidden()
+            .cursor_crosshair()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| this.preview_down(event, cx)),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &MouseMoveEvent, _, cx| this.preview_move(event, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| this.preview_up(event, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| this.preview_up(event, cx)),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        rect.set((
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        ));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            )
+            .child(
+                img(path)
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .h(px(height))
+                    .object_fit(ObjectFit::Fill),
+            );
+
+        if let Some(box_xywh) = sample.box_xywh {
+            picture = picture.child(positioned_box(
+                left + box_xywh[0] * width,
+                top + box_xywh[1] * height,
+                box_xywh[2] * width,
+                box_xywh[3] * height,
+                theme::ACCENT,
+            ));
+        }
+
+        if let Some(draw) = editor.draw {
+            let box_left = draw.start[0].min(draw.current[0]);
+            let box_top = draw.start[1].min(draw.current[1]);
+            let box_width = (draw.start[0] - draw.current[0]).abs();
+            let box_height = (draw.start[1] - draw.current[1]).abs();
+            picture = picture.child(positioned_box(
+                left + box_left * width,
+                top + box_top * height,
+                box_width * width,
+                box_height * height,
+                theme::GOOD,
+            ));
+        }
+
+        picture = picture.child(
+            div()
+                .absolute()
+                .left(px(10.0))
+                .bottom(px(10.0))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(rgba(0x090a0de0))
+                .text_xs()
+                .text_color(rgb(theme::TEXT_SOFT))
+                .child(if sample.box_xywh.is_some() {
+                    "Проведите мышью, чтобы заменить бокс"
+                } else {
+                    "Проведите мышью по табаку, чтобы нарисовать бокс"
+                }),
+        );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(picture)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("clear-box")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(theme::SURFACE))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.clear_reference_box(cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Очистить бокс"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::FAINT))
+                            .child("Изменения сохраняются сразу"),
+                    ),
+            )
+    }
+
+    fn render_new_method_modal(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(draft) = self.new_method.clone() else {
+            return div().into_any_element();
+        };
+
+        let prompt_selected = draft.kind == NewMethodKind::Prompt;
+        let reference_selected = draft.kind == NewMethodKind::ReferenceBox;
+
+        let mut presets = div().flex().flex_wrap().gap(px(6.0));
+        for preset in ["tobacco", "leaf", "plant", "tobacco plant"] {
+            presets = presets.child(
+                div()
+                    .id(ElementId::Name(format!("prompt-preset-{preset}").into()))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(rgb(theme::BG_DEEP))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SOFT))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_prompt_preset(preset, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SOFT))
+                            .child(preset),
+                    ),
+            );
+        }
+
+        let fields = if prompt_selected {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .child(self.text_field(
+                    InputTarget::NewMethodName,
+                    "Название",
+                    &draft.name,
+                    "например, tobacco",
+                    cx,
+                ))
+                .child(self.text_field(
+                    InputTarget::NewMethodPrompt,
+                    "Промпт для SAM 3",
+                    &draft.prompt,
+                    "tobacco / leaf / plant",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::FAINT))
+                                .child("Быстрый выбор"),
+                        )
+                        .child(presets),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.0))
+                .child(self.text_field(
+                    InputTarget::NewMethodName,
+                    "Название",
+                    &draft.name,
+                    "например, Reference box",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(theme::BG_DEEP))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(
+                            "После создания откроется выбор изображений: отметьте одну или \
+                             несколько картинок и проведите мышью бокс-образец на каждой.",
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let panel = div()
+            .w(px(520.0))
+            .p(px(22.0))
+            .rounded(px(16.0))
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child("Новый способ детекции"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child("Выберите тип и задайте название."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("new-method-prompt")
+                            .flex_1()
+                            .p(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(if prompt_selected {
+                                theme::ACCENT_DARK
+                            } else {
+                                theme::BG_DEEP
+                            }))
+                            .border_1()
+                            .border_color(rgb(if prompt_selected {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_SOFT
+                            }))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_new_method_kind(NewMethodKind::Prompt, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("Текстовый промпт"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("tobacco, leaf, plant, …"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("new-method-reference")
+                            .flex_1()
+                            .p(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(rgb(if reference_selected {
+                                theme::ACCENT_DARK
+                            } else {
+                                theme::BG_DEEP
+                            }))
+                            .border_1()
+                            .border_color(rgb(if reference_selected {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER_SOFT
+                            }))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_new_method_kind(NewMethodKind::ReferenceBox, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("Reference box"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("свои изображения и боксы"),
+                            ),
+                    ),
+            )
+            .child(fields)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("new-method-cancel")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                            .on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.close_new_method(cx)
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("Отмена"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("new-method-add")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .hover(|this| this.bg(rgb(theme::GOOD)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.submit_new_method(window, cx)
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::BG_DEEP))
+                                    .child("Добавить"),
+                            ),
+                    ),
+            );
+
+        deferred(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .bg(rgba(0x090a0de6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_new_method(cx)),
+                )
+                .child(panel),
+        )
+        .with_priority(20)
+        .into_any_element()
+    }
+
+    fn text_field(
+        &self,
+        target: InputTarget,
+        label: &'static str,
+        value: &str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let focused = self.active_input == Some(target);
+        let display = if value.is_empty() {
+            placeholder.to_string()
+        } else {
+            format!("{value}{}", if focused { "▏" } else { "" })
+        };
+        let display_color = if value.is_empty() {
+            theme::FAINT
+        } else {
+            theme::TEXT
+        };
+
+        let mut field = div()
+            .id(ElementId::Name(format!("input-{}", target as usize).into()))
+            .p(px(8.0))
+            .rounded(px(7.0))
+            .bg(rgb(theme::BG_DEEP))
+            .border_1()
+            .border_color(rgb(if focused {
+                theme::ACCENT
+            } else {
+                theme::BORDER_SOFT
+            }))
+            .cursor_text()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.active_input = Some(target);
+                    window.focus(&this.input_focus);
+                    cx.notify();
+                }),
+            )
+            .child(div().text_xs().text_color(rgb(theme::FAINT)).child(label))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(display_color))
+                    .truncate()
+                    .child(display),
+            );
+
+        if focused {
+            field = field
+                .track_focus(&self.input_focus)
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    this.on_input_key(target, event, window, cx)
+                }));
+        }
+
+        field.into_any_element()
+    }
+
+    fn set_prompt_preset(&mut self, preset: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.new_method.as_mut() {
+            draft.prompt = preset.to_string();
+            if draft.name.trim().is_empty() || draft.name == "tobacco plant" {
+                draft.name = preset.to_string();
+            }
+        }
+        self.active_input = Some(InputTarget::NewMethodPrompt);
+        window.focus(&self.input_focus);
+        cx.notify();
     }
 }
 
@@ -753,6 +2685,21 @@ impl Render for ReviewApp {
                 cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     if this.open_select.is_some() {
                         this.open_select = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.update_scrollbar_drag(event, cx);
+                } else if this.scrollbar_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -780,6 +2727,11 @@ impl Render for ReviewApp {
             root = root.child(menu);
         }
 
+        if self.new_method.is_some() {
+            let modal = self.render_new_method_modal(cx);
+            root = root.child(modal);
+        }
+
         root
     }
 }
@@ -794,13 +2746,24 @@ impl ReviewApp {
         let image_index = open.image_index;
 
         let mut options = div().flex().flex_col().gap(px(1.0));
-        for variant in dataset::VARIANTS {
-            let is_selected = variant.id == selected;
+        let mut choices: Vec<(String, String, String)> = self
+            .methods
+            .methods
+            .iter()
+            .map(|method| (method.id.clone(), method.name.clone(), method.hint()))
+            .collect();
+        choices.push((
+            "original".to_string(),
+            "Исходная маска".to_string(),
+            "Разметка исходного датасета без SAM 3".to_string(),
+        ));
+
+        for (id, title, hint) in choices {
+            let is_selected = id == selected;
+            let option_id = format!("variant-option-{image_index}-{id}");
             options = options.child(
                 div()
-                    .id(ElementId::Name(
-                        format!("variant-option-{image_index}-{}", variant.id).into(),
-                    ))
+                    .id(ElementId::Name(option_id.into()))
                     .flex()
                     .items_start()
                     .gap(px(10.0))
@@ -811,7 +2774,7 @@ impl ReviewApp {
                     .when(is_selected, |this| this.bg(rgb(theme::SURFACE_HOVER)))
                     .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.choose_variant(image_index, variant.id, cx)
+                        this.choose_variant(image_index, id.clone(), cx)
                     }))
                     .child(
                         div()
@@ -839,18 +2802,8 @@ impl ReviewApp {
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(theme::TEXT))
-                                    .child(variant.title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(theme::MUTED))
-                                    .child(variant.hint),
-                            ),
+                            .child(div().text_sm().text_color(rgb(theme::TEXT)).child(title))
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(hint)),
                     )
                     .when(is_selected, |this| {
                         this.child(div().flex_1()).child(
@@ -911,7 +2864,8 @@ fn render_row(
     index: usize,
     name: SharedString,
     path: PathBuf,
-    variant: Variant,
+    title: String,
+    hint: String,
     verdict: Verdict,
     cx: &mut Context<ReviewApp>,
 ) -> gpui::Div {
@@ -931,7 +2885,7 @@ fn render_row(
                 .border_1()
                 .border_color(rgb(theme::BORDER))
                 .overflow_hidden()
-                .child(render_meta_panel(index, &name, variant, verdict, cx))
+                .child(render_meta_panel(index, &name, title, hint, verdict, cx))
                 .child(render_photo(path, name)),
         )
 }
@@ -939,7 +2893,8 @@ fn render_row(
 fn render_meta_panel(
     index: usize,
     name: &SharedString,
-    variant: Variant,
+    title: String,
+    hint: String,
     verdict: Verdict,
     cx: &mut Context<ReviewApp>,
 ) -> gpui::Div {
@@ -1013,7 +2968,7 @@ fn render_meta_panel(
                         .text_sm()
                         .text_color(rgb(theme::TEXT))
                         .truncate()
-                        .child(variant.title),
+                        .child(title),
                 )
                 .child(div().text_sm().text_color(rgb(theme::MUTED)).child("⌄")),
         )
@@ -1022,7 +2977,7 @@ fn render_meta_panel(
                 .mt(px(6.0))
                 .text_xs()
                 .text_color(rgb(theme::FAINT))
-                .child(variant.hint),
+                .child(hint),
         )
         .child(div().mt(px(14.0)).child(section_label("ОЦЕНКА")))
         .child(
@@ -1165,6 +3120,164 @@ fn verdict_row(
         .into_any_element()
 }
 
+fn fit_rect(container_width: f32, container_height: f32, image_size: [u32; 2]) -> Rect {
+    let image_width = image_size[0] as f32;
+    let image_height = image_size[1] as f32;
+    if image_width <= 0.0 || image_height <= 0.0 {
+        return (0.0, 0.0, container_width, container_height);
+    }
+    let scale = (container_width / image_width).min(container_height / image_height);
+    let width = image_width * scale;
+    let height = image_height * scale;
+    (
+        (container_width - width) / 2.0,
+        (container_height - height) / 2.0,
+        width,
+        height,
+    )
+}
+
+fn chip(text: impl Into<String>) -> gpui::Div {
+    div()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(rgb(theme::BG_DEEP))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SOFT))
+        .text_xs()
+        .text_color(rgb(theme::TEXT_SOFT))
+        .child(text.into())
+}
+
+fn positioned_box(left: f32, top: f32, width: f32, height: f32, color: u32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(width.max(1.0)))
+        .h(px(height.max(1.0)))
+        .rounded(px(2.0))
+        .border_2()
+        .border_color(rgb(color))
+        .bg(rgba((color << 8) | 0x30))
+}
+
+fn sample_thumb(
+    dataset_dir: &Path,
+    sample: &ReferenceSample,
+    width: f32,
+    height: f32,
+) -> gpui::Div {
+    let (left, top, image_width, image_height) = fit_rect(width, height, sample.image_size);
+    let mut thumb = div()
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .bg(rgb(theme::BG_DEEP))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SOFT))
+        .overflow_hidden()
+        .child(
+            img(sample.path(dataset_dir))
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(image_width))
+                .h(px(image_height))
+                .object_fit(ObjectFit::Fill),
+        );
+
+    if let Some(box_xywh) = sample.box_xywh {
+        thumb = thumb.child(positioned_box(
+            left + box_xywh[0] * image_width,
+            top + box_xywh[1] * image_height,
+            box_xywh[2] * image_width,
+            box_xywh[3] * image_height,
+            theme::ACCENT,
+        ));
+    }
+
+    thumb
+}
+
+fn render_picker_row(
+    image_index: usize,
+    name: String,
+    path: PathBuf,
+    selected: bool,
+    cx: &mut Context<ReviewApp>,
+) -> gpui::AnyElement {
+    div()
+        .id(ElementId::Name(format!("picker-row-{image_index}").into()))
+        .h(px(PICKER_ROW_HEIGHT))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .when(selected, |this| this.bg(rgb(theme::SURFACE_RAISED)))
+        .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.toggle_picker_selection(image_index, cx)
+        }))
+        .child(
+            div()
+                .size(px(16.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(rgb(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER
+                }))
+                .bg(rgb(if selected {
+                    theme::ACCENT
+                } else {
+                    theme::BG_DEEP
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(theme::BG_DEEP))
+                            .child("✓"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .size(px(50.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .overflow_hidden()
+                .bg(rgb(theme::BG_DEEP))
+                .child(img(path).size_full().object_fit(ObjectFit::Cover)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(rgb(if selected {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_SOFT
+                }))
+                .truncate()
+                .child(name),
+        )
+        .into_any_element()
+}
+
 fn section_label(label: &'static str) -> gpui::Div {
     div().text_xs().text_color(rgb(theme::FAINT)).child(label)
 }
@@ -1184,38 +3297,6 @@ fn count_chip(symbol: &'static str, value: usize, color: u32, background: u32) -
                 .text_xs()
                 .text_color(rgb(theme::TEXT_SOFT))
                 .child(value.to_string()),
-        )
-}
-
-fn field(label: &'static str, value: String, hint: impl Into<String>) -> gpui::Div {
-    let hint = hint.into();
-
-    div()
-        .flex_1()
-        .min_w_0()
-        .p(px(14.0))
-        .rounded(px(10.0))
-        .bg(rgb(theme::BG_DEEP))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SOFT))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(div().text_xs().text_color(rgb(theme::FAINT)).child(label))
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::TEXT))
-                .truncate()
-                .child(value),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme::MUTED))
-                .truncate()
-                .child(hint),
         )
 }
 

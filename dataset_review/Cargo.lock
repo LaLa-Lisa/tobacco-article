@@ -1265,6 +1265,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "gpui",
+ "image",
  "serde",
  "serde_json",
 ]
