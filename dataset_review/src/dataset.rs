@@ -28,12 +28,7 @@ pub struct Variant {
     pub hint: &'static str,
 }
 
-pub const VARIANTS: [Variant; 4] = [
-    Variant {
-        id: "yolo_boxes",
-        title: "YOLO-боксы",
-        hint: "Референсные боксы из data/tobacco_yolo",
-    },
+pub const VARIANTS: [Variant; 3] = [
     Variant {
         id: "reference_box",
         title: "Reference box",
@@ -51,7 +46,7 @@ pub const VARIANTS: [Variant; 4] = [
     },
 ];
 
-pub const FALLBACK_VARIANT_ID: &str = "yolo_boxes";
+pub const FALLBACK_VARIANT_ID: &str = "original";
 
 pub fn variant_by_id(id: &str) -> Variant {
     VARIANTS
@@ -98,7 +93,6 @@ pub fn default_dataset_dir() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let candidates = [
         manifest.join("../data/tobacco_migrated/images"),
-        manifest.join("../data/tobacco_yolo/images"),
         PathBuf::from("data/tobacco_migrated/images"),
     ];
 
@@ -158,8 +152,17 @@ fn cli_value(flag: &str) -> Option<String> {
 }
 
 fn run_config() -> Option<serde_json::Value> {
-    let raw = fs::read_to_string(run_config_path()).ok()?;
+    let raw = read_text(&run_config_path())?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Read a UTF-8 text file without a byte-order mark.
+///
+/// Editors on Windows sometimes write a BOM; serde rejects it if it is kept.
+fn read_text(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|raw| raw.trim_start_matches('\u{feff}').to_string())
 }
 
 /// Read the run-level settings shown as read-only context on the second page.
@@ -169,11 +172,11 @@ pub struct RunConditions {
     pub available: bool,
     pub prompt_mode: Option<String>,
     pub tobacco_prompt: Option<String>,
-    pub tobacco_reference: Option<serde_json::Value>,
     pub confidence: Option<f64>,
     pub resolution: Option<u64>,
     pub weed_prompt: Option<String>,
     pub checkpoint: Option<String>,
+    pub checkpoint_path: Option<String>,
 }
 
 impl RunConditions {
@@ -185,9 +188,8 @@ impl RunConditions {
                 .trim_start_matches(r"\\?\")
                 .to_string(),
         );
-        let config = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let config =
+            read_text(&path).and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
 
         let Some(config) = config else {
             return Self {
@@ -195,13 +197,24 @@ impl RunConditions {
                 available: false,
                 prompt_mode: None,
                 tobacco_prompt: None,
-                tobacco_reference: None,
                 confidence: None,
                 resolution: None,
                 weed_prompt: None,
                 checkpoint: None,
+                checkpoint_path: None,
             };
         };
+
+        let checkpoint_path = config
+            .get("checkpoint")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        let checkpoint = checkpoint_path.as_deref().map(|value| {
+            Path::new(value)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| value.to_string())
+        });
 
         Self {
             path,
@@ -209,27 +222,20 @@ impl RunConditions {
             prompt_mode: config
                 .get("tobacco_prompt_mode")
                 .and_then(|value| value.as_str())
+                .filter(|mode| *mode != "yolo_boxes")
                 .map(str::to_owned),
             tobacco_prompt: config
                 .get("tobacco_prompt")
                 .and_then(|value| value.as_str())
                 .map(str::to_owned),
-            tobacco_reference: config.get("tobacco_reference").cloned(),
             confidence: config.get("confidence").and_then(|value| value.as_f64()),
             resolution: config.get("resolution").and_then(|value| value.as_u64()),
             weed_prompt: config
                 .get("weed_prompt")
                 .and_then(|value| value.as_str())
                 .map(str::to_owned),
-            checkpoint: config
-                .get("checkpoint")
-                .and_then(|value| value.as_str())
-                .map(|value| {
-                    Path::new(value)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| value.to_string())
-                }),
+            checkpoint,
+            checkpoint_path,
         }
     }
 }
@@ -242,8 +248,6 @@ pub enum MethodKind {
     Prompt,
     /// SAM 3 receives one or more user-drawn reference boxes.
     ReferenceBox,
-    /// Reference boxes sampled automatically from the YOLO dataset.
-    YoloBoxes,
 }
 
 impl MethodKind {
@@ -251,7 +255,14 @@ impl MethodKind {
         match self {
             MethodKind::Prompt => "text",
             MethodKind::ReferenceBox => "reference_box",
-            MethodKind::YoloBoxes => "yolo_boxes",
+        }
+    }
+
+    /// Kind name used by the Python inference protocol.
+    pub fn worker_kind(self) -> &'static str {
+        match self {
+            MethodKind::Prompt => "prompt",
+            MethodKind::ReferenceBox => "reference_box",
         }
     }
 }
@@ -275,15 +286,6 @@ impl ReferenceSample {
     }
 }
 
-/// Automatic reference-box sampling settings kept for the legacy YOLO mode.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct YoloReferences {
-    pub dataset: String,
-    pub count: usize,
-    pub seed: u64,
-    pub class_id: i64,
-}
-
 /// One way to detect tobacco, as shown on the conditions page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DetectionMethod {
@@ -294,8 +296,6 @@ pub struct DetectionMethod {
     pub prompt: Option<String>,
     #[serde(default)]
     pub samples: Vec<ReferenceSample>,
-    #[serde(default)]
-    pub yolo: Option<YoloReferences>,
 }
 
 impl DetectionMethod {
@@ -328,17 +328,6 @@ impl DetectionMethod {
                     )
                 }
             }
-            MethodKind::YoloBoxes => match &self.yolo {
-                Some(yolo) => format!(
-                    "{} {} из {} · seed {} · класс {}",
-                    yolo.count,
-                    plural_ru(yolo.count, "бокс", "бокса", "боксов"),
-                    tail_path(&yolo.dataset, 2),
-                    yolo.seed,
-                    yolo.class_id
-                ),
-                None => "Автоматическая выборка боксов из YOLO".to_string(),
-            },
         }
     }
 }
@@ -365,10 +354,13 @@ impl MethodStore {
     }
 
     /// Load the methods file, seeding the built-in methods when it is missing.
+    ///
+    /// Older files may still contain the removed `yolo_boxes` method. Such
+    /// entries are dropped instead of invalidating the whole file, so the user's
+    /// prompt and reference-box methods survive the migration.
     pub fn load(path: &Path, conditions: &RunConditions) -> Self {
-        let mut store = fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<MethodStore>(&raw).ok())
+        let mut store = read_text(path)
+            .and_then(|raw| parse_methods(&raw))
             .unwrap_or_else(|| Self::default_for(conditions));
 
         store.version = METHODS_VERSION;
@@ -386,57 +378,6 @@ impl MethodStore {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "tobacco plant".to_string());
 
-        let mut reference_samples = Vec::new();
-        let mut yolo = YoloReferences {
-            dataset: "../data/tobacco_yolo".to_string(),
-            count: 1,
-            seed: 44,
-            class_id: 0,
-        };
-
-        if let Some(reference) = conditions.tobacco_reference.as_ref() {
-            if let Some(dataset) = reference.get("dataset").and_then(|value| value.as_str()) {
-                yolo.dataset = dataset.to_string();
-            }
-            if let Some(count) = reference.get("count").and_then(|value| value.as_u64()) {
-                yolo.count = count as usize;
-            }
-            if let Some(seed) = reference.get("seed").and_then(|value| value.as_u64()) {
-                yolo.seed = seed;
-            }
-            if let Some(class_id) = reference.get("class_id").and_then(|value| value.as_i64()) {
-                yolo.class_id = class_id;
-            }
-
-            let image = reference.get("image").and_then(|value| value.as_str());
-            let image_size = reference.get("image_size").and_then(|value| {
-                let width = value.get(0)?.as_u64()?;
-                let height = value.get(1)?.as_u64()?;
-                Some([width as u32, height as u32])
-            });
-            if let (Some(image), Some(image_size)) = (image, image_size) {
-                let box_xywh = reference
-                    .get("box_xywh")
-                    .and_then(|value| {
-                        let values: Vec<f32> = value
-                            .as_array()?
-                            .iter()
-                            .map(|value| value.as_f64().map(|value| value as f32))
-                            .collect::<Option<_>>()?;
-                        (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
-                    })
-                    .and_then(|box_xywh| normalize_box_xywh(box_xywh, image_size));
-                reference_samples.push(ReferenceSample {
-                    image: Path::new(image)
-                        .file_name()
-                        .map(|value| value.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| image.to_string()),
-                    image_size,
-                    box_xywh,
-                });
-            }
-        }
-
         let mut store = Self::new();
         store.methods.push(DetectionMethod {
             id: "text".to_string(),
@@ -444,23 +385,13 @@ impl MethodStore {
             kind: MethodKind::Prompt,
             prompt: Some(prompt),
             samples: Vec::new(),
-            yolo: None,
         });
         store.methods.push(DetectionMethod {
             id: "reference_box".to_string(),
             name: "Reference box".to_string(),
             kind: MethodKind::ReferenceBox,
             prompt: None,
-            samples: reference_samples,
-            yolo: None,
-        });
-        store.methods.push(DetectionMethod {
-            id: "yolo_boxes".to_string(),
-            name: "YOLO-боксы".to_string(),
-            kind: MethodKind::YoloBoxes,
-            prompt: None,
             samples: Vec::new(),
-            yolo: Some(yolo),
         });
         store
     }
@@ -508,7 +439,6 @@ impl MethodStore {
             kind: MethodKind::Prompt,
             prompt: Some(prompt),
             samples: Vec::new(),
-            yolo: None,
         });
         id
     }
@@ -525,7 +455,6 @@ impl MethodStore {
             kind: MethodKind::ReferenceBox,
             prompt: None,
             samples: Vec::new(),
-            yolo: None,
         });
         id
     }
@@ -566,38 +495,23 @@ fn plural_ru(
     }
 }
 
-fn normalize_box_xywh(box_xywh: [f32; 4], image_size: [u32; 2]) -> Option<[f32; 4]> {
-    let [x, y, width, height] = box_xywh;
-    let [image_width, image_height] = image_size;
-    if image_width == 0
-        || image_height == 0
-        || !box_xywh.iter().all(|value| value.is_finite())
-        || width <= 0.0
-        || height <= 0.0
-        || x < 0.0
-        || y < 0.0
-        || x + width > image_width as f32 + 1e-3
-        || y + height > image_height as f32 + 1e-3
+/// Parse a methods file, discarding the removed `yolo_boxes` method.
+fn parse_methods(raw: &str) -> Option<MethodStore> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(methods) = value
+        .get_mut("methods")
+        .and_then(|methods| methods.as_array_mut())
     {
-        return None;
+        methods.retain(|method| {
+            method.get("kind").and_then(|kind| kind.as_str()) != Some("yolo_boxes")
+        });
+        for method in methods.iter_mut() {
+            if let Some(method) = method.as_object_mut() {
+                method.remove("yolo");
+            }
+        }
     }
-
-    Some([
-        x / image_width as f32,
-        y / image_height as f32,
-        width / image_width as f32,
-        height / image_height as f32,
-    ])
-}
-
-fn tail_path(path: &str, components: usize) -> String {
-    let parts: Vec<String> = Path::new(path)
-        .components()
-        .rev()
-        .take(components)
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    parts.into_iter().rev().collect::<Vec<_>>().join("/")
+    serde_json::from_value(value).ok()
 }
 
 /// List supported images in `dir`, sorted naturally (`image_2` before `image_10`).
@@ -697,14 +611,18 @@ impl ReviewStore {
 
     /// Load a store; a missing or unreadable file starts an empty one.
     pub fn load(path: &Path, dataset: &str) -> Self {
-        let mut store = fs::read_to_string(path)
-            .ok()
+        let mut store = read_text(path)
             .and_then(|raw| serde_json::from_str::<ReviewStore>(&raw).ok())
             .unwrap_or_else(|| ReviewStore::new(dataset));
 
         store.version = STORE_VERSION;
         if store.dataset.is_empty() {
             store.dataset = dataset.to_string();
+        }
+        for entry in store.images.values_mut() {
+            if entry.variant == "yolo_boxes" {
+                entry.variant = FALLBACK_VARIANT_ID.to_string();
+            }
         }
         store
     }
@@ -914,12 +832,12 @@ mod tests {
         let path = temp_file("store");
         let mut store = ReviewStore::new("test-dataset");
         store.set_variant("image_000001.png", "text");
-        store.set_verdict("image_000001.png", Verdict::Good, "yolo_boxes");
-        store.set_verdict("image_000002.png", Verdict::Bad, "yolo_boxes");
+        store.set_verdict("image_000001.png", Verdict::Good, "text");
+        store.set_verdict("image_000002.png", Verdict::Bad, "text");
         store.save(&path).unwrap();
 
         let loaded = ReviewStore::load(&path, "test-dataset");
-        assert_eq!(loaded.variant_for("image_000001.png", "yolo_boxes"), "text");
+        assert_eq!(loaded.variant_for("image_000001.png", "text"), "text");
         assert_eq!(loaded.verdict_for("image_000001.png"), Verdict::Good);
         assert_eq!(loaded.verdict_for("image_000002.png"), Verdict::Bad);
         assert_eq!(loaded.verdict_for("image_000003.png"), Verdict::None);
@@ -936,9 +854,9 @@ mod tests {
     #[test]
     fn verdict_can_be_cleared() {
         let mut store = ReviewStore::new("test-dataset");
-        store.set_verdict("image.png", Verdict::Good, "yolo_boxes");
+        store.set_verdict("image.png", Verdict::Good, "text");
         assert_eq!(store.verdict_for("image.png"), Verdict::Good);
-        store.set_verdict("image.png", Verdict::None, "yolo_boxes");
+        store.set_verdict("image.png", Verdict::None, "text");
         assert_eq!(store.verdict_for("image.png"), Verdict::None);
         assert!(
             store.entry("image.png").is_some(),
@@ -952,11 +870,11 @@ mod tests {
             available: false,
             prompt_mode: None,
             tobacco_prompt: None,
-            tobacco_reference: None,
             confidence: None,
             resolution: None,
             weed_prompt: None,
             checkpoint: None,
+            checkpoint_path: None,
         }
     }
 
@@ -969,14 +887,14 @@ mod tests {
             .iter()
             .map(|method| method.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["text", "reference_box", "yolo_boxes"]);
+        assert_eq!(ids, vec!["text", "reference_box"]);
         assert_eq!(
             store.method("text").unwrap().prompt.as_deref(),
             Some("tobacco plant")
         );
         assert_eq!(
-            store.method("yolo_boxes").unwrap().kind,
-            MethodKind::YoloBoxes
+            store.method("reference_box").unwrap().kind,
+            MethodKind::ReferenceBox
         );
     }
 
@@ -1017,12 +935,73 @@ mod tests {
     }
 
     #[test]
-    fn reference_box_normalization_rejects_out_of_bounds() {
-        assert_eq!(
-            normalize_box_xywh([10.0, 20.0, 30.0, 40.0], [100, 100]),
-            Some([0.1, 0.2, 0.3, 0.4])
-        );
-        assert!(normalize_box_xywh([90.0, 0.0, 30.0, 10.0], [100, 100]).is_none());
-        assert!(normalize_box_xywh([0.0, 0.0, 0.0, 10.0], [100, 100]).is_none());
+    fn legacy_yolo_methods_are_dropped_on_load() {
+        let path = temp_file("legacy_methods");
+        let legacy = r#"{
+            "version": 1,
+            "methods": [
+                {
+                    "id": "text",
+                    "name": "tobacco plant",
+                    "kind": "prompt",
+                    "prompt": "tobacco plant",
+                    "samples": []
+                },
+                {
+                    "id": "yolo_boxes",
+                    "name": "YOLO-боксы",
+                    "kind": "yolo_boxes",
+                    "prompt": null,
+                    "samples": [],
+                    "yolo": {
+                        "dataset": "../data/tobacco_yolo",
+                        "count": 1,
+                        "seed": 44,
+                        "class_id": 0
+                    }
+                }
+            ]
+        }"#;
+        fs::write(&path, legacy).unwrap();
+
+        let loaded = MethodStore::load(&path, &empty_conditions());
+        assert!(loaded.method("yolo_boxes").is_none());
+        assert_eq!(loaded.methods.len(), 1);
+        assert_eq!(loaded.methods[0].id, "text");
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn state_load_accepts_utf8_bom() {
+        let path = temp_file("bom");
+        fs::write(
+            &path,
+            "\u{feff}{\"version\":1,\"dataset\":\"test\",\"images\":{\"image.png\":{\"variant\":\"text\",\"verdict\":\"good\"}}}",
+        )
+        .unwrap();
+
+        let loaded = ReviewStore::load(&path, "test");
+        assert_eq!(loaded.variant_for("image.png", "original"), "text");
+        assert_eq!(loaded.verdict_for("image.png"), Verdict::Good);
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn legacy_yolo_variant_falls_back_to_original() {
+        assert_eq!(variant_by_id("yolo_boxes").id, "original");
+
+        let path = temp_file("legacy_reviews");
+        fs::write(
+            &path,
+            r#"{"version":1,"dataset":"test","images":{"image.png":{"variant":"yolo_boxes","verdict":"good"}}}"#,
+        )
+        .unwrap();
+
+        let loaded = ReviewStore::load(&path, "test");
+        assert_eq!(loaded.variant_for("image.png", "text"), "original");
+
+        fs::remove_file(&path).unwrap();
     }
 }

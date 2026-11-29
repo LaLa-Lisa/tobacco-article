@@ -1,9 +1,9 @@
 //! The two-page review shell.
 //!
 //! Page 1 is a virtualised vertical feed of dataset photographs. Each card has
-//! the file name, the detection variant used for that photograph, and two
-//! mutually exclusive verdict checkboxes. Page 2 is the future conditions
-//! editor; for now it shows the run settings that the editor will operate on.
+//! the file name, the selected detection method with its result overlay, and two
+//! mutually exclusive verdict checkboxes. Page 2 edits the detection methods
+//! and shows the read-only run settings they are applied with.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use futures::channel::oneshot;
 
 use gpui::{
     AnyImageCache, App, Asset as _, AssetLogger, ClickEvent, Context, Deferred, ElementId, Entity,
@@ -27,6 +28,7 @@ use crate::dataset::{
     self, Counts, DetectionMethod, ImageItem, MethodKind, MethodStore, ReferenceSample,
     ReviewStore, RunConditions, Verdict,
 };
+use crate::results::{self, ResultMetadata, Sam3Worker, WorkerResponse};
 use crate::theme;
 
 const FEED_WIDTH: f32 = 960.0;
@@ -39,6 +41,8 @@ const METHODS_CACHE_SIZE: usize = 32;
 const PREVIEW_WIDTH: f32 = 600.0;
 const PREVIEW_HEIGHT: f32 = 400.0;
 const PICKER_ROW_HEIGHT: f32 = 54.0;
+/// SAM 3 is serial on one GPU, so only one visible card may occupy the worker.
+const MAX_INFLIGHT: usize = 1;
 
 type Rect = (f32, f32, f32, f32);
 
@@ -72,6 +76,22 @@ struct NewMethodDraft {
     kind: NewMethodKind,
     name: String,
     prompt: String,
+}
+
+/// What the right-hand photo currently shows for one image and method.
+#[derive(Clone, Debug)]
+enum ResultState {
+    Loading {
+        message: String,
+    },
+    Ready {
+        path: PathBuf,
+        instances: Option<usize>,
+        score: Option<f64>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +143,15 @@ pub struct ReviewApp {
     reference_editor: Option<ReferenceEditor>,
     preview_rect: Rc<Cell<Rect>>,
     picker_scroll: UniformListScrollHandle,
+    results: HashMap<String, ResultState>,
+    inflight: HashSet<String>,
+    worker: Option<Sam3Worker>,
+    worker_error: Option<String>,
+    masks_dir: PathBuf,
+    python_path: PathBuf,
+    checkpoint_path: PathBuf,
+    checkpoint_stamp: String,
+    confidence: f64,
 }
 
 impl ReviewApp {
@@ -148,6 +177,16 @@ impl ReviewApp {
         let methods_path = dataset::default_methods_path();
         let methods = MethodStore::load(&methods_path, &conditions);
         let methods_error = methods.save(&methods_path).err();
+        let masks_dir = results::default_masks_dir();
+        let python_path = results::default_python();
+        let checkpoint_path = conditions
+            .checkpoint_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .unwrap_or_else(results::default_checkpoint);
+        let checkpoint_stamp = results::file_stamp(&checkpoint_path);
+        let confidence = conditions.confidence.unwrap_or(results::DEFAULT_CONFIDENCE);
 
         Self {
             images,
@@ -173,6 +212,15 @@ impl ReviewApp {
             reference_editor: None,
             preview_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             picker_scroll: UniformListScrollHandle::new(),
+            results: HashMap::new(),
+            inflight: HashSet::new(),
+            worker: None,
+            worker_error: None,
+            masks_dir,
+            python_path,
+            checkpoint_path,
+            checkpoint_stamp,
+            confidence,
         }
     }
 
@@ -273,6 +321,14 @@ impl ReviewApp {
         if let Some(name) = self.images.get(image_index).map(|item| item.name.clone()) {
             self.store.set_variant(&name, &variant_id);
             self.persist();
+            // Selecting a method again after a failure should retry it.
+            let key = self.result_key_for(&name, &variant_id);
+            if matches!(self.results.get(&key), Some(ResultState::Error { .. })) {
+                self.results.remove(&key);
+            }
+            if self.worker_error.is_some() && self.worker.is_none() {
+                self.worker_error = None;
+            }
         }
         self.open_select = None;
         cx.notify();
@@ -293,6 +349,240 @@ impl ReviewApp {
         let default_variant = self.default_variant.clone();
         self.store.set_verdict(&name, next, &default_variant);
         self.persist();
+        cx.notify();
+    }
+
+    fn result_key_for(&self, image_name: &str, variant: &str) -> String {
+        if variant == "original" {
+            let signature = format!("original|dataset={}", self.dataset_key);
+            return results::result_key(&signature, image_name);
+        }
+        let signature = match self.methods.method(variant) {
+            Some(method) => {
+                results::method_signature(method, self.confidence, &self.checkpoint_stamp)
+            }
+            None => format!("missing|{variant}"),
+        };
+        results::result_key(&signature, image_name)
+    }
+
+    /// Resolve the photo shown on the right: a cached overlay, a local original
+    /// mask overlay, or a request to the SAM 3 worker.
+    fn result_state(
+        &mut self,
+        image_name: &str,
+        variant: &str,
+        cx: &mut Context<Self>,
+    ) -> ResultState {
+        let key = self.result_key_for(image_name, variant);
+        if let Some(state) = self.results.get(&key) {
+            return state.clone();
+        }
+
+        let output = results::overlay_path(&self.masks_dir, &key);
+        if output.is_file() {
+            let metadata = results::read_metadata(&self.masks_dir, &key);
+            let state = ResultState::Ready {
+                path: output,
+                instances: metadata.as_ref().and_then(|metadata| metadata.instances),
+                score: metadata.as_ref().and_then(|metadata| metadata.score),
+            };
+            self.results.insert(key, state.clone());
+            return state;
+        }
+
+        if variant == "original" {
+            let state = self.build_original_result(image_name, &key);
+            self.results.insert(key, state.clone());
+            return state;
+        }
+
+        let Some(method) = self.methods.method(variant).cloned() else {
+            let state = ResultState::Error {
+                message: "Способ больше не существует".to_string(),
+            };
+            self.results.insert(key, state.clone());
+            return state;
+        };
+        if let Some(problem) = method_problem(&method) {
+            let state = ResultState::Error { message: problem };
+            self.results.insert(key, state.clone());
+            return state;
+        }
+        if self.inflight.contains(&key) || self.inflight.len() >= MAX_INFLIGHT {
+            return ResultState::Loading {
+                message: "В очереди на SAM 3".to_string(),
+            };
+        }
+        if !self.checkpoint_path.is_file() {
+            let state = ResultState::Error {
+                message: format!(
+                    "Чекпоинт SAM 3 не найден: {}",
+                    self.checkpoint_path.display()
+                ),
+            };
+            self.results.insert(key, state.clone());
+            return state;
+        }
+        if let Err(error) = self.ensure_worker() {
+            let state = ResultState::Error { message: error };
+            self.results.insert(key, state.clone());
+            return state;
+        }
+
+        let payload = self.worker_payload(&method, image_name, &key, &output);
+        let Some(worker) = self.worker.as_ref() else {
+            let state = ResultState::Error {
+                message: "SAM 3 worker не запущен".to_string(),
+            };
+            self.results.insert(key, state.clone());
+            return state;
+        };
+        let receiver = worker.request(payload);
+        self.inflight.insert(key.clone());
+        let state = ResultState::Loading {
+            message: format!("SAM 3: применяем «{}»", method.name),
+        };
+        self.results.insert(key.clone(), state.clone());
+
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            this.update(cx, |this, cx| this.finish_result(key, response, cx))
+                .ok();
+        })
+        .detach();
+
+        state
+    }
+
+    fn build_original_result(&self, image_name: &str, key: &str) -> ResultState {
+        let Some(mask_path) = results::semantic_mask_path(&self.dataset_dir, image_name) else {
+            return ResultState::Error {
+                message: format!("Нет исходной маски для {image_name}"),
+            };
+        };
+        let image_path = self.dataset_dir.join(image_name);
+        let output = results::overlay_path(&self.masks_dir, key);
+        match results::write_original_overlay(&image_path, &mask_path, &output) {
+            Ok(()) => {
+                let _ = results::write_metadata(
+                    &self.masks_dir,
+                    key,
+                    &ResultMetadata {
+                        instances: None,
+                        score: None,
+                    },
+                );
+                ResultState::Ready {
+                    path: output,
+                    instances: None,
+                    score: None,
+                }
+            }
+            Err(error) => ResultState::Error { message: error },
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Result<(), String> {
+        if self.worker.as_ref().is_some_and(Sam3Worker::is_alive) {
+            return Ok(());
+        }
+        self.worker = None;
+        if let Some(error) = self.worker_error.clone() {
+            return Err(error);
+        }
+        match Sam3Worker::start(
+            self.python_path.clone(),
+            results::worker_script(),
+            results::worker_log_path(&self.masks_dir),
+        ) {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                Ok(())
+            }
+            Err(error) => {
+                self.worker_error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    fn worker_payload(
+        &self,
+        method: &DetectionMethod,
+        image_name: &str,
+        key: &str,
+        output: &Path,
+    ) -> serde_json::Value {
+        // Reference prompts depend only on the samples and checkpoint, not on
+        // the target image, so the worker can encode them once per method.
+        let method_key = match method.kind {
+            MethodKind::ReferenceBox => results::result_key(
+                &results::method_signature(method, self.confidence, &self.checkpoint_stamp),
+                "",
+            ),
+            MethodKind::Prompt => key.to_string(),
+        };
+        let samples: Vec<&ReferenceSample> = method
+            .samples
+            .iter()
+            .filter(|sample| sample.box_xywh.is_some())
+            .collect();
+        serde_json::json!({
+            "id": key,
+            "image": self.dataset_dir.join(image_name).display().to_string(),
+            "output": output.display().to_string(),
+            "kind": method.kind.worker_kind(),
+            "prompt": method.prompt,
+            "samples": samples,
+            "method_key": method_key,
+            "dataset_dir": self.dataset_dir.display().to_string(),
+            "checkpoint": self.checkpoint_path.display().to_string(),
+            "confidence": self.confidence,
+        })
+    }
+
+    fn finish_result(
+        &mut self,
+        key: String,
+        response: Result<WorkerResponse, oneshot::Canceled>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inflight.remove(&key);
+        let state = match response {
+            Ok(response) if response.ok => {
+                let path = response
+                    .output
+                    .clone()
+                    .filter(|path| path.is_file())
+                    .unwrap_or_else(|| results::overlay_path(&self.masks_dir, &key));
+                if path.is_file() {
+                    let metadata = ResultMetadata {
+                        instances: response.instances,
+                        score: response.score,
+                    };
+                    let _ = results::write_metadata(&self.masks_dir, &key, &metadata);
+                    ResultState::Ready {
+                        path,
+                        instances: response.instances,
+                        score: response.score,
+                    }
+                } else {
+                    ResultState::Error {
+                        message: "SAM 3 не записал файл результата".to_string(),
+                    }
+                }
+            }
+            Ok(response) => ResultState::Error {
+                message: response
+                    .error
+                    .unwrap_or_else(|| "SAM 3 вернул ошибку".to_string()),
+            },
+            Err(_) => ResultState::Error {
+                message: "SAM 3 worker недоступен".to_string(),
+            },
+        };
+        self.results.insert(key, state);
         cx.notify();
     }
 
@@ -940,18 +1230,22 @@ impl ReviewApp {
                     let Some(item) = this.images.get(index) else {
                         continue;
                     };
+                    let name = item.name.clone();
+                    let path = item.path.clone();
 
-                    let variant_id = this.store.variant_for(&item.name, &this.default_variant);
+                    let variant_id = this.store.variant_for(&name, &this.default_variant);
                     let (title, hint) = this.method_label(&variant_id);
-                    let verdict = this.store.verdict_for(&item.name);
+                    let verdict = this.store.verdict_for(&name);
+                    let result = this.result_state(&name, &variant_id, cx);
 
                     rows.push(render_row(
                         index,
-                        SharedString::from(item.name.clone()),
-                        item.path.clone(),
+                        SharedString::from(name),
+                        path,
                         title,
                         hint,
                         verdict,
+                        result,
                         cx,
                     ));
                 }
@@ -1162,6 +1456,17 @@ impl ReviewApp {
                 ))
                 .into_any_element(),
         };
+        let (worker_text, worker_color) = if self.worker_error.is_some() {
+            ("SAM 3: ошибка запуска".to_string(), theme::BAD)
+        } else if let Some(worker) = self.worker.as_ref() {
+            if worker.is_alive() {
+                ("SAM 3: процесс запущен".to_string(), theme::GOOD)
+            } else {
+                ("SAM 3: процесс остановлен".to_string(), theme::BAD)
+            }
+        } else {
+            ("SAM 3: ожидает метода".to_string(), theme::FAINT)
+        };
 
         div()
             .flex_shrink_0()
@@ -1182,6 +1487,12 @@ impl ReviewApp {
                     .truncate()
                     .text_color(rgb(theme::FAINT))
                     .child(format!("Датасет: {}", self.dataset_dir.display())),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(rgb(worker_color))
+                    .child(worker_text),
             )
             .child(status)
     }
@@ -1520,7 +1831,6 @@ impl ReviewApp {
         let (symbol, color, background) = match method.kind {
             MethodKind::Prompt => ("Aa", theme::ACCENT, theme::ACCENT_DARK),
             MethodKind::ReferenceBox => ("▭", theme::GOOD, theme::GOOD_DARK),
-            MethodKind::YoloBoxes => ("Y", theme::TEXT_SOFT, theme::BORDER_SOFT),
         };
 
         let details = match method.kind {
@@ -1580,17 +1890,6 @@ impl ReviewApp {
                         )
                         .into_any_element()
                 }
-            }
-            MethodKind::YoloBoxes => {
-                let mut row = div().flex().flex_wrap().gap(px(6.0)).child(chip("авто"));
-                if let Some(yolo) = method.yolo.as_ref() {
-                    row = row
-                        .child(chip(format!("{} бокс(ов)", yolo.count)))
-                        .child(chip(format!("seed {}", yolo.seed)))
-                        .child(chip(format!("класс {}", yolo.class_id)))
-                        .child(chip(tail_path(Path::new(&yolo.dataset), 2)));
-                }
-                row.into_any_element()
             }
         };
 
@@ -2860,6 +3159,32 @@ impl ReviewApp {
     }
 }
 
+fn method_problem(method: &DetectionMethod) -> Option<String> {
+    match method.kind {
+        MethodKind::Prompt => {
+            let prompt = method.prompt.as_deref().unwrap_or("").trim();
+            if prompt.is_empty() {
+                Some("У способа не задан текстовый промпт".to_string())
+            } else {
+                None
+            }
+        }
+        MethodKind::ReferenceBox => {
+            let boxes = method
+                .samples
+                .iter()
+                .filter(|sample| sample.box_xywh.is_some())
+                .count();
+            if boxes == 0 {
+                Some("В способе нет боксов-образцов — настройте его на второй странице".to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     index: usize,
     name: SharedString,
@@ -2867,8 +3192,10 @@ fn render_row(
     title: String,
     hint: String,
     verdict: Verdict,
+    result: ResultState,
     cx: &mut Context<ReviewApp>,
 ) -> gpui::Div {
+    let photo_title = title.clone();
     div()
         .h(px(ROW_HEIGHT))
         .w_full()
@@ -2886,7 +3213,7 @@ fn render_row(
                 .border_color(rgb(theme::BORDER))
                 .overflow_hidden()
                 .child(render_meta_panel(index, &name, title, hint, verdict, cx))
-                .child(render_photo(path, name)),
+                .child(render_photo(path, name, photo_title, result)),
         )
 }
 
@@ -3004,10 +3331,55 @@ fn render_meta_panel(
         )
 }
 
-fn render_photo(path: PathBuf, name: SharedString) -> gpui::Div {
+fn render_photo(
+    path: PathBuf,
+    name: SharedString,
+    title: String,
+    result: ResultState,
+) -> gpui::Div {
     let fallback_name = name.clone();
+    let display_path = match &result {
+        ResultState::Ready { path, .. } => path.clone(),
+        ResultState::Loading { .. } | ResultState::Error { .. } => path,
+    };
+    let (badge, color, background) = match &result {
+        ResultState::Loading { message } => (message.clone(), theme::ACCENT, theme::ACCENT_DARK),
+        ResultState::Error { message } => (
+            format!(
+                "Ошибка: {}",
+                message.lines().next().unwrap_or(message.as_str())
+            ),
+            theme::BAD,
+            theme::BAD_DARK,
+        ),
+        ResultState::Ready {
+            instances: Some(0), ..
+        } => (
+            format!("{title} · ничего не найдено"),
+            theme::TEXT_SOFT,
+            theme::BORDER_SOFT,
+        ),
+        ResultState::Ready {
+            instances: Some(count),
+            score,
+            ..
+        } => (
+            format!(
+                "{title} · объектов: {count}{}",
+                score
+                    .map(|value| format!(" · {value:.2}"))
+                    .unwrap_or_default()
+            ),
+            theme::GOOD,
+            theme::GOOD_DARK,
+        ),
+        ResultState::Ready {
+            instances: None, ..
+        } => (title.clone(), theme::ACCENT, theme::ACCENT_DARK),
+    };
 
-    div()
+    let mut photo = div()
+        .relative()
         .flex_1()
         .min_w_0()
         .h_full()
@@ -3019,7 +3391,7 @@ fn render_photo(path: PathBuf, name: SharedString) -> gpui::Div {
         .justify_center()
         .overflow_hidden()
         .child(
-            img(path)
+            img(display_path)
                 .size_full()
                 .object_fit(ObjectFit::Contain)
                 .with_loading(|| {
@@ -3050,6 +3422,41 @@ fn render_photo(path: PathBuf, name: SharedString) -> gpui::Div {
                         .into_any_element()
                 }),
         )
+        .child(
+            div()
+                .absolute()
+                .left(px(12.0))
+                .top(px(12.0))
+                .max_w(px(520.0))
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(rgb(background))
+                .border_1()
+                .border_color(rgb(color))
+                .text_xs()
+                .text_color(rgb(color))
+                .truncate()
+                .child(badge),
+        );
+
+    if !matches!(result, ResultState::Ready { .. }) {
+        photo = photo.child(
+            div()
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(12.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x090a0de0))
+                .text_xs()
+                .text_color(rgb(theme::FAINT))
+                .child("показано исходное фото"),
+        );
+    }
+
+    photo
 }
 
 fn verdict_row(

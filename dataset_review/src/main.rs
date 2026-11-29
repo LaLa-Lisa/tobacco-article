@@ -1,11 +1,12 @@
 //! Dataset review prototype.
 //!
-//! Page 1 is a feed of dataset photographs for checking how tobacco was
-//! detected/segmented on each image. Page 2 is reserved for the conditions
-//! editor described next.
+//! Page 1 is a feed of dataset photographs with the result of the selected
+//! detection method and the reviewer's verdict. Page 2 edits the detection
+//! methods that page 1 can apply.
 
 mod app;
 mod dataset;
+mod results;
 mod theme;
 
 use gpui::{
