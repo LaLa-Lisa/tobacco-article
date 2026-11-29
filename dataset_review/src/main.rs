@@ -1,68 +1,38 @@
-//! Minimal GPUI "hello world" window.
+//! Dataset review prototype.
 //!
-//! Mirrors the upstream example from the `gpui` crate (examples/hello_world.rs),
-//! with a window title and a bit of extra layout so it is easy to confirm that
-//! the renderer actually draws text and shapes.
+//! Page 1 is a feed of dataset photographs for checking how tobacco was
+//! detected/segmented on each image. Page 2 is reserved for the conditions
+//! editor described next.
+
+mod app;
+mod dataset;
+mod theme;
 
 use gpui::{
-    App, Application, Bounds, Context, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point,
+    px, size,
 };
-
-struct HelloWorld {
-    text: SharedString,
-}
-
-impl Render for HelloWorld {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(rgb(0x1e1f22))
-            .size_full()
-            .justify_center()
-            .items_center()
-            .text_xl()
-            .text_color(rgb(0xffffff))
-            .child(format!("Hello, {}!", self.text))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0xa0a0a0))
-                    .child("a window rendered by GPUI"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().size_6().rounded_md().bg(gpui::red()))
-                    .child(div().size_6().rounded_md().bg(gpui::green()))
-                    .child(div().size_6().rounded_md().bg(gpui::blue()))
-                    .child(div().size_6().rounded_md().bg(gpui::yellow())),
-            )
-    }
-}
 
 fn main() {
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(520.0), px(320.0)), cx);
+        // Use an explicit origin: on this machine GPUI 0.2 centers the window
+        // using logical display coordinates, which pushes it past the right edge
+        // of a 125%-scaled screen.
+        let bounds = Bounds::new(point(px(40.0), px(40.0)), size(px(1180.0), px(820.0)));
+
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(980.0), px(680.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Hello, GPUI".into()),
+                    title: Some("Разметка табака — просмотр".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| HelloWorld {
-                    text: "World".into(),
-                })
-            },
+            |_, cx| cx.new(app::ReviewApp::new),
         )
-        .expect("failed to open the hello world window");
+        .expect("failed to open the dataset review window");
 
         cx.activate(true);
     });

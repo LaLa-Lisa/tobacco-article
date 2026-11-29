@@ -3,7 +3,14 @@ name = "dataset_review"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "Dataset review desktop app (GPUI), starting from the hello-world window"
+description = "Dataset review desktop app for checking tobacco annotation variants"
 
 [dependencies]
+futures = "0.3"
 gpui = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev]
+# Keeps the debug build cheap and avoids the MSVC /Z7 path for C dependencies.
+debug = 0
