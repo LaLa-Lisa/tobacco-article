@@ -32,6 +32,9 @@ pub enum BridgeEvent {
 #[derive(Debug)]
 pub enum AppEvent {
     Discovery(Result<Discovery, String>),
+    /// Повторное чтение реестра без экрана загрузки: отмечает веса, появившиеся
+    /// после обучения или скачивания.
+    DiscoveryRefreshed(Result<Discovery, String>),
     Job { key: String, event: BridgeEvent },
     /// Результат чтения датасета для страницы «Датасет».
     Dataset {
@@ -268,10 +271,25 @@ pub fn spawn_job(
 
 /// Обнаружение окружения выполняется в фоне: импорт библиотек может быть долгим.
 pub fn spawn_discovery(python: &Path, sender: mpsc::Sender<AppEvent>) {
+    spawn_discovery_into(python, sender, false);
+}
+
+/// Повторное обнаружение после успешной задачи: обновляет отметки весов, не
+/// переводя страницу в состояние «идёт поиск окружения».
+pub fn spawn_discovery_refresh(python: &Path, sender: mpsc::Sender<AppEvent>) {
+    spawn_discovery_into(python, sender, true);
+}
+
+fn spawn_discovery_into(python: &Path, sender: mpsc::Sender<AppEvent>, refresh: bool) {
     let python = python.to_path_buf();
     thread::spawn(move || {
         let result = run_discovery(&python);
-        let _ = sender.send(AppEvent::Discovery(result));
+        let event = if refresh {
+            AppEvent::DiscoveryRefreshed(result)
+        } else {
+            AppEvent::Discovery(result)
+        };
+        let _ = sender.send(event);
     });
 }
 

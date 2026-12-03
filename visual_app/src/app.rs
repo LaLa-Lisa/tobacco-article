@@ -39,6 +39,10 @@ pub struct VisualApp {
     pub queue: VecDeque<String>,
     pub running: Option<Running>,
     pub python: std::path::PathBuf,
+    /// Идёт фоновое перечитывание реестра после завершённой задачи.
+    refresh_in_flight: bool,
+    /// Пока реестр читался, завершилась ещё одна задача — нужен повторный проход.
+    refresh_pending: bool,
     /// Страница «Датасет»: разобранный датасет, кэш карточек и переключатели.
     pub browser: Browser,
     dataset_generation: u64,
@@ -64,6 +68,8 @@ impl VisualApp {
             queue: VecDeque::new(),
             running: None,
             python,
+            refresh_in_flight: false,
+            refresh_pending: false,
             browser: Browser::default(),
             dataset_generation: 0,
             preview_epoch: 0,
@@ -112,30 +118,18 @@ impl VisualApp {
         match event {
             AppEvent::Discovery(result) => {
                 match result {
-                    Ok(discovery) => {
-                        self.python = std::path::PathBuf::from(&discovery.python);
-                        if self.settings.dataset.is_none() {
-                            self.settings.dataset = Some(discovery.dataset.clone());
-                        }
-                        if self.settings.viewer_dataset.is_none() {
-                            self.settings.viewer_dataset = Some(discovery.dataset.clone());
-                        }
-                        if self.settings.images.is_none() {
-                            self.settings.images = discovery
-                                .images_list
-                                .clone()
-                                .or_else(|| Some(discovery.images_dir.clone()));
-                        }
-                        self.save_settings();
-                        self.models = discovery.models.clone();
-                        self.prune_selection();
-                        self.discovery = DiscoveryState::Ready(discovery);
-                        if self.page == Page::Dataset {
-                            self.ensure_viewer_loaded(cx);
-                            self.sync_gallery_previews(cx);
-                        }
-                    }
+                    Ok(discovery) => self.apply_discovery(discovery, true, cx),
                     Err(message) => self.discovery = DiscoveryState::Failed(message),
+                }
+                true
+            }
+            AppEvent::DiscoveryRefreshed(result) => {
+                self.refresh_in_flight = false;
+                if let Ok(discovery) = result {
+                    self.apply_discovery(discovery, false, cx);
+                }
+                if std::mem::take(&mut self.refresh_pending) {
+                    self.refresh_models(cx);
                 }
                 true
             }
@@ -149,13 +143,42 @@ impl VisualApp {
         }
     }
 
+    /// Применяет описание окружения. Первое чтение подставляет пути по умолчанию,
+    /// повторное — только обновляет реестр, не трогая настройки пользователя.
+    fn apply_discovery(&mut self, discovery: Discovery, initialize: bool, cx: &mut Context<Self>) {
+        self.python = std::path::PathBuf::from(&discovery.python);
+        if initialize {
+            if self.settings.dataset.is_none() {
+                self.settings.dataset = Some(discovery.dataset.clone());
+            }
+            if self.settings.viewer_dataset.is_none() {
+                self.settings.viewer_dataset = Some(discovery.dataset.clone());
+            }
+            if self.settings.images.is_none() {
+                self.settings.images = discovery
+                    .images_list
+                    .clone()
+                    .or_else(|| Some(discovery.images_dir.clone()));
+            }
+            self.save_settings();
+        }
+        self.models = discovery.models.clone();
+        self.prune_selection();
+        self.discovery = DiscoveryState::Ready(discovery);
+        if initialize && self.page == Page::Dataset {
+            self.ensure_viewer_loaded(cx);
+            self.sync_gallery_previews(cx);
+        }
+    }
+
     fn handle_job_event(
         &mut self,
         key: &str,
         event: BridgeEvent,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> bool {
         let mut finished_key = None;
+        let mut weights_changed = false;
         if let Some(job) = self.jobs.get_mut(key) {
             match event {
                 BridgeEvent::Ready => {}
@@ -195,6 +218,9 @@ impl VisualApp {
                     }
                 }
                 BridgeEvent::Exited(code) => {
+                    // Процесс завершён — состояние весов на диске окончательное,
+                    // независимо от того, чем закончилась задача.
+                    weights_changed = true;
                     if self.running.as_ref().map(|running| running.key.as_str()) == Some(key) {
                         self.running = None;
                     }
@@ -216,6 +242,12 @@ impl VisualApp {
                     finished_key = Some(key.to_string());
                 }
             }
+        }
+        if weights_changed {
+            // Отметки «весов нет / веса есть / обучена» берутся из реестра,
+            // поэтому после завершения задачи перечитываем его, не дожидаясь
+            // перезапуска приложения.
+            self.refresh_models(cx);
         }
         if finished_key.is_some() {
             self.start_next();
@@ -569,8 +601,25 @@ impl VisualApp {
     pub fn retry_discovery(&mut self, cx: &mut Context<Self>) {
         self.python = bridge::python_from(&self.settings);
         self.discovery = DiscoveryState::Loading;
+        self.refresh_pending = false;
         bridge::spawn_discovery(&self.python, self.sender.clone());
         cx.notify();
+    }
+
+    /// Перечитывает реестр в фоне. Нужен после обучения или замера: веса на
+    /// диске меняются, а `models` без этого остаётся снимком старта приложения.
+    pub fn refresh_models(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_in_flight {
+            self.refresh_pending = true;
+            return;
+        }
+        self.refresh_in_flight = true;
+        bridge::spawn_discovery_refresh(&self.python, self.sender.clone());
+        cx.notify();
+    }
+
+    pub fn is_refreshing(&self) -> bool {
+        self.refresh_in_flight
     }
 
     pub fn enqueue(&mut self, action: Action, model_id: &str, cx: &mut Context<Self>) {
@@ -781,26 +830,29 @@ impl VisualApp {
             ),
             DiscoveryState::Failed(_) => (theme::bad(), "мост недоступен".to_string()),
         };
-        div()
+        let mut status = div()
             .flex()
             .items_center()
             .gap_2()
             .child(widgets::dot(color))
-            .child(widgets::faint(text))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(24.))
-                    .px_2()
-                    .rounded(px(6.))
-                    .bg(theme::panel())
-                    .border_1()
-                    .border_color(theme::border())
-                    .text_xs()
-                    .text_color(theme::muted())
-                    .child(format!("выбрано {}", self.selected.len())),
-            )
+            .child(widgets::faint(text));
+        if self.refresh_in_flight {
+            status = status.child(widgets::faint("обновляю реестр…"));
+        }
+        status.child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(24.))
+                .px_2()
+                .rounded(px(6.))
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border())
+                .text_xs()
+                .text_color(theme::muted())
+                .child(format!("выбрано {}", self.selected.len())),
+        )
     }
 
     fn error_banner(&self, message: &str, cx: &mut Context<Self>) -> Div {

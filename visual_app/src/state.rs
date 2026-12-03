@@ -485,6 +485,24 @@ mod tests {
     }
 
     #[test]
+    fn weights_label_follows_the_refreshed_flags() {
+        let model = |raw: &str| serde_json::from_str::<ModelInfo>(raw).unwrap();
+        assert_eq!(
+            model(r#"{"id": "m", "task": "detect"}"#).weights_label(),
+            "весов нет"
+        );
+        assert_eq!(
+            model(r#"{"id": "m", "task": "detect", "pretrained": true}"#).weights_label(),
+            "веса есть"
+        );
+        assert_eq!(
+            model(r#"{"id": "m", "task": "detect", "pretrained": true, "trained": true}"#)
+                .weights_label(),
+            "обучена"
+        );
+    }
+
+    #[test]
     fn settings_survive_a_json_round_trip() {
         let settings = Settings {
             epochs: 12,

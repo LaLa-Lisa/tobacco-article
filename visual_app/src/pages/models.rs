@@ -72,7 +72,16 @@ pub fn models_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
                             .when(!app.selected.is_empty(), |element| {
                                 element
                                     .on_click(cx.listener(|this, _, _, cx| this.clear_selection(cx)))
-                            })),
+                            }))
+                            .child(
+                                widgets::button("Обновить", ButtonKind::Ghost, !app.is_refreshing())
+                                    .id("refresh-models")
+                                    .when(!app.is_refreshing(), |element| {
+                                        element.on_click(
+                                            cx.listener(|this, _, _, cx| this.refresh_models(cx)),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         div()
