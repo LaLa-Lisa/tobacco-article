@@ -11,7 +11,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use gpui::RenderImage;
+use gpui::{
+    Pixels, RenderImage, ScrollStrategy, UniformListScrollHandle, point, px,
+};
 use image::{
     DynamicImage, Frame, GenericImageView, Rgba, RgbaImage, imageops::FilterType,
 };
@@ -155,6 +157,10 @@ pub struct Browser {
     pub previews: HashMap<PreviewKey, PreviewSlot>,
     /// Какие строки галереи сейчас видны; обновляет сама галерея.
     pub visible_shared: Arc<Mutex<Range<usize>>>,
+    /// Прокрутка галереи: по ней считаются ползунок и перетаскивание.
+    pub gallery_scroll: UniformListScrollHandle,
+    last_scroll: Pixels,
+    scrollable: bool,
 }
 
 impl Default for Browser {
@@ -166,6 +172,9 @@ impl Default for Browser {
             show_masks: true,
             previews: HashMap::new(),
             visible_shared: Arc::new(Mutex::new(0..GALLERY_COLUMNS)),
+            gallery_scroll: UniformListScrollHandle::new(),
+            last_scroll: px(0.0),
+            scrollable: false,
         }
     }
 }
@@ -192,6 +201,7 @@ impl Browser {
         self.state = LoadState::Ready(data);
         self.previews.clear();
         self.reset_visible();
+        self.scroll_to_top();
     }
 
     pub fn fail(&mut self, message: String) {
@@ -228,6 +238,53 @@ impl Browser {
         if let Ok(mut visible) = self.visible_shared.lock() {
             *visible = 0..GALLERY_COLUMNS;
         }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.gallery_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.0), px(0.0)));
+        self.gallery_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.last_scroll = px(0.0);
+        self.scrollable = false;
+    }
+
+    /// Изменилась ли прокрутка или доступность ползунка: нужно перерисовать.
+    pub fn scroll_changed(&mut self) -> bool {
+        let scrollable = scroll_metrics(&self.gallery_scroll).is_some();
+        let offset = self.gallery_scroll.0.borrow().base_handle.offset().y;
+        let changed = offset != self.last_scroll || scrollable != self.scrollable;
+        self.last_scroll = offset;
+        self.scrollable = scrollable;
+        changed
+    }
+
+    /// Доля высоты списка под указателем. Координаты — оконные.
+    pub fn scroll_fraction_at(&self, y: Pixels) -> Option<f32> {
+        let state = self.gallery_scroll.0.borrow();
+        let bounds = state.base_handle.bounds();
+        if bounds.size.height <= px(0.0) {
+            return None;
+        }
+        Some(((y - bounds.top()) / bounds.size.height).clamp(0.0, 1.0))
+    }
+
+    /// Прокручивает список к доле содержимого.
+    pub fn scroll_to_fraction(&self, fraction: f32) {
+        let state = self.gallery_scroll.0.borrow();
+        let Some(size) = state.last_item_size else {
+            return;
+        };
+        let viewport = size.item.height / px(1.0);
+        let content = size.contents.height / px(1.0);
+        let max = (content - viewport).max(0.0);
+        let amount = fraction.clamp(0.0, 1.0) * max;
+        state
+            .base_handle
+            .set_offset(point(px(0.0), px(-amount)));
     }
 
     pub fn has_preview(&self, key: &PreviewKey) -> bool {
@@ -295,8 +352,25 @@ impl Browser {
         }
         self.split = index;
         self.reset_visible();
+        self.scroll_to_top();
         true
     }
+}
+
+/// Доля прокрутки и относительная высота ползунка.
+pub fn scroll_metrics(handle: &UniformListScrollHandle) -> Option<(f32, f32)> {
+    let state = handle.0.borrow();
+    let size = state.last_item_size?;
+    let viewport = size.item.height / px(1.0);
+    let content = size.contents.height / px(1.0);
+    let max = (content - viewport).max(0.0);
+    if max <= 1.0 {
+        return None;
+    }
+    let offset = -(state.base_handle.offset().y / px(1.0));
+    let fraction = (offset / max).clamp(0.0, 1.0);
+    let thumb = (viewport / content).clamp(0.06, 1.0);
+    Some((fraction, thumb))
 }
 
 // --- загрузка датасета ---

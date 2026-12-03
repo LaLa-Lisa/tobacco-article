@@ -100,6 +100,9 @@ impl VisualApp {
             }
         }
         self.sync_gallery_previews(cx);
+        if self.page == Page::Dataset && self.browser.scroll_changed() {
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -430,6 +433,11 @@ impl VisualApp {
         self.drop_gallery_previews(cx);
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.sync_gallery_previews(cx);
+        cx.notify();
+    }
+
+    pub fn scroll_gallery_to(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.browser.scroll_to_fraction(fraction);
         cx.notify();
     }
 

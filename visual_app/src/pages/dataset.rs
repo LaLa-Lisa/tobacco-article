@@ -4,14 +4,14 @@
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, Context, Div, ObjectFit, ParentElement, SharedString, Stateful, Styled, div, img,
-    prelude::*, px, uniform_list,
+    AnyElement, Context, Div, MouseButton, ObjectFit, ParentElement, SharedString, Stateful,
+    Styled, div, img, prelude::*, px, relative, uniform_list,
 };
 
 use crate::app::VisualApp;
 use crate::dataset::{
     DatasetData, DatasetImage, GALLERY_COLUMNS, GALLERY_ROW_HEIGHT, LoadState, PreviewKey,
-    PreviewOptions, PreviewSlot, SplitData, TOBACCO_RGB, WEED_RGB,
+    PreviewOptions, PreviewSlot, SplitData, TOBACCO_RGB, WEED_RGB, scroll_metrics,
 };
 use crate::pages::warnings;
 use crate::state::short_path;
@@ -36,7 +36,7 @@ pub fn dataset_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             if !data.warnings.is_empty() {
                 page = page.child(warnings(&data.warnings));
             }
-            page.child(gallery(app))
+            page.child(gallery(app, cx))
         }
     }
 }
@@ -258,7 +258,7 @@ fn toggle(
         )
 }
 
-fn gallery(app: &VisualApp) -> Div {
+fn gallery(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     let Some(split) = app.browser.split() else {
         return empty_hint("Нет выбранной выборки");
     };
@@ -285,7 +285,8 @@ fn gallery(app: &VisualApp) -> Div {
         },
     )
     .flex_1()
-    .min_h_0();
+    .min_h_0()
+    .track_scroll(app.browser.gallery_scroll.clone());
 
     div()
         .flex()
@@ -302,7 +303,77 @@ fn gallery(app: &VisualApp) -> Div {
                 .child(widgets::muted(format!("Изображения · {count}")))
                 .child(widgets::faint("прокрутите выборку целиком")),
         )
-        .child(list)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .gap_1()
+                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                .child(list)
+                .child(scrollbar(app, cx)),
+        )
+}
+
+fn scrollbar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Stateful<Div> {
+    let metrics = scroll_metrics(&app.browser.gallery_scroll);
+    let mut track = div()
+        .id("dataset-scrollbar")
+        .relative()
+        .flex_none()
+        .w(px(18.))
+        .h_full()
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut VisualApp,
+                 event: &gpui::MouseDownEvent,
+                 _: &mut gpui::Window,
+                 cx: &mut Context<VisualApp>| {
+                    if let Some(fraction) = this.browser.scroll_fraction_at(event.position.y) {
+                        this.scroll_gallery_to(fraction, cx);
+                    }
+                },
+            ),
+        )
+        .on_mouse_move(cx.listener(
+            |this: &mut VisualApp,
+             event: &gpui::MouseMoveEvent,
+             _: &mut gpui::Window,
+             cx: &mut Context<VisualApp>| {
+                if event.dragging()
+                    && let Some(fraction) = this.browser.scroll_fraction_at(event.position.y)
+                {
+                    this.scroll_gallery_to(fraction, cx);
+                }
+            },
+        ))
+        .child(
+            div()
+                .absolute()
+                .left(px(6.))
+                .top(px(0.))
+                .w(px(6.))
+                .h_full()
+                .rounded(px(3.))
+                .bg(theme::border()),
+        );
+
+    if let Some((fraction, thumb)) = metrics {
+        track = track.child(
+            div()
+                .absolute()
+                .left(px(4.))
+                .w(px(10.))
+                .top(relative(fraction * (1.0 - thumb)))
+                .h(relative(thumb))
+                .rounded(px(5.))
+                .bg(theme::accent())
+                .hover(|style| style.bg(theme::text())),
+        );
+    }
+    track
 }
 
 fn gallery_row(
