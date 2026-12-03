@@ -2,6 +2,7 @@
 
 mod app;
 mod bridge;
+mod dataset;
 mod pages;
 mod state;
 mod theme;
@@ -13,7 +14,7 @@ use gpui::{
 
 use crate::app::VisualApp;
 
-/// Точка входа: одно окно с тремя страницами исследования.
+/// Точка входа: одно окно с четырьмя страницами исследования.
 fn main() {
     Application::new().run(|cx: &mut App| {
         // Quit the process once the last window has been closed.

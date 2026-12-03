@@ -11,6 +11,7 @@ use std::thread;
 
 use serde_json::Value;
 
+use crate::dataset::{DatasetData, PreviewImage};
 use crate::state::{Action, Discovery, ModelInfo, Settings, file_exists};
 
 #[derive(Debug)]
@@ -32,6 +33,16 @@ pub enum BridgeEvent {
 pub enum AppEvent {
     Discovery(Result<Discovery, String>),
     Job { key: String, event: BridgeEvent },
+    /// Результат чтения датасета для страницы «Датасет».
+    Dataset {
+        token: u64,
+        result: Result<DatasetData, String>,
+    },
+    /// Готовый кадр предпросмотра или ошибка его отрисовки.
+    Preview {
+        token: u64,
+        result: Result<PreviewImage, String>,
+    },
 }
 
 pub fn app_dir() -> PathBuf {

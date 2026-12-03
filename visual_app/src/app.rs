@@ -1,6 +1,7 @@
 //! Корневое представление: состояние, очередь задач и переключение страниц.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use gpui::{
 use serde_json::Value;
 
 use crate::bridge::{self, AppEvent, BridgeEvent};
-use crate::pages::{fps_page, models_page, training_page};
+use crate::dataset::{self, Browser, DatasetData, LoadState, PreviewImage, PreviewKey};
+use crate::pages::{dataset_page, fps_page, models_page, training_page};
 use crate::state::{
     Action, Discovery, DiscoveryState, JobState, ModelInfo, Page, Phase, Settings,
 };
@@ -35,6 +37,10 @@ pub struct VisualApp {
     pub queue: VecDeque<String>,
     pub running: Option<Running>,
     pub python: std::path::PathBuf,
+    /// Страница «Датасет»: разобранный датасет, кадр и переключатели.
+    pub browser: Browser,
+    dataset_generation: u64,
+    preview_generation: u64,
     events: mpsc::Receiver<AppEvent>,
     sender: mpsc::Sender<AppEvent>,
 }
@@ -56,6 +62,9 @@ impl VisualApp {
             queue: VecDeque::new(),
             running: None,
             python,
+            browser: Browser::default(),
+            dataset_generation: 0,
+            preview_generation: 0,
             events,
             sender,
         };
@@ -102,6 +111,9 @@ impl VisualApp {
                         if self.settings.dataset.is_none() {
                             self.settings.dataset = Some(discovery.dataset.clone());
                         }
+                        if self.settings.viewer_dataset.is_none() {
+                            self.settings.viewer_dataset = Some(discovery.dataset.clone());
+                        }
                         if self.settings.images.is_none() {
                             self.settings.images = discovery
                                 .images_list
@@ -112,12 +124,17 @@ impl VisualApp {
                         self.models = discovery.models.clone();
                         self.prune_selection();
                         self.discovery = DiscoveryState::Ready(discovery);
+                        if self.page == Page::Dataset {
+                            self.ensure_viewer_loaded(cx);
+                        }
                     }
                     Err(message) => self.discovery = DiscoveryState::Failed(message),
                 }
                 true
             }
             AppEvent::Job { key, event } => self.handle_job_event(&key, event, cx),
+            AppEvent::Dataset { token, result } => self.handle_dataset(token, result, cx),
+            AppEvent::Preview { token, result } => self.handle_preview(token, result, cx),
         }
     }
 
@@ -209,11 +226,194 @@ impl VisualApp {
         self.settings.save(&self.settings_path);
     }
 
+    // --- страница «Датасет» ---
+
+    fn handle_dataset(
+        &mut self,
+        token: u64,
+        result: Result<DatasetData, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if token != self.dataset_generation {
+            return false;
+        }
+        match result {
+            Ok(data) => {
+                if let Some(old) = self.browser.take_preview_image() {
+                    cx.drop_image(old, None);
+                }
+                self.browser.set_data(data);
+                self.request_preview(cx);
+            }
+            Err(message) => self.browser.fail(message),
+        }
+        cx.notify();
+        true
+    }
+
+    fn handle_preview(
+        &mut self,
+        token: u64,
+        result: Result<PreviewImage, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if token != self.preview_generation {
+            return false;
+        }
+        let Some(key) = self.browser.preview_key() else {
+            return false;
+        };
+        match result {
+            Ok(preview) => self.browser.finish_preview(key, preview),
+            Err(message) => self.browser.fail_preview(key, message),
+        }
+        cx.notify();
+        true
+    }
+
+    /// Перечитывает датасет по пути из настроек; работа идёт в фоновом потоке.
+    pub fn load_viewer_dataset(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.browser.take_preview_image() {
+            cx.drop_image(old, None);
+        }
+        let Some(path) = self.settings.viewer_dataset_path().map(PathBuf::from) else {
+            self.browser.clear();
+            cx.notify();
+            return;
+        };
+        self.dataset_generation = self.dataset_generation.wrapping_add(1);
+        let token = self.dataset_generation;
+        self.browser.begin_loading();
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = dataset::load(&path);
+            let _ = sender.send(AppEvent::Dataset { token, result });
+        });
+        cx.notify();
+    }
+
+    /// Загружает датасет при первом открытии вкладки, но не перезагружает готовый.
+    pub fn ensure_viewer_loaded(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.browser.state, LoadState::Empty)
+            && self.settings.viewer_dataset_path().is_some()
+        {
+            self.load_viewer_dataset(cx);
+        }
+    }
+
+    pub fn pick_viewer_dataset_file(&mut self, cx: &mut Context<Self>) {
+        self.pick_viewer_dataset(false, cx);
+    }
+
+    pub fn pick_viewer_dataset_directory(&mut self, cx: &mut Context<Self>) {
+        self.pick_viewer_dataset(true, cx);
+    }
+
+    fn pick_viewer_dataset(&mut self, directories: bool, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: false,
+            prompt: Some(SharedString::from(if directories {
+                "Выберите каталог датасета"
+            } else {
+                "Выберите data.yaml или список изображений"
+            })),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.viewer_dataset = Some(path.to_string_lossy().into_owned());
+                        this.save_settings();
+                        this.load_viewer_dataset(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Запускает отрисовку текущего кадра, если он ещё не готов с этими флагами.
+    pub fn request_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.browser.current_image().cloned() else {
+            return;
+        };
+        let options = self.browser.options();
+        let key = PreviewKey {
+            image: item.image.clone(),
+            options,
+        };
+        if self.browser.preview_is(&key) {
+            return;
+        }
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        let token = self.preview_generation;
+        if let Some(old) = self.browser.take_preview_image() {
+            cx.drop_image(old, None);
+        }
+        self.browser.begin_preview(key);
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = dataset::render_preview(&item, options);
+            let _ = sender.send(AppEvent::Preview { token, result });
+        });
+        cx.notify();
+    }
+
+    pub fn select_dataset_split(&mut self, index: usize, cx: &mut Context<Self>) {
+        let valid = index != self.browser.split
+            && self
+                .browser
+                .data()
+                .map(|data| index < data.splits.len())
+                .unwrap_or(false);
+        if !valid {
+            return;
+        }
+        if let Some(old) = self.browser.take_preview_image() {
+            cx.drop_image(old, None);
+        }
+        self.browser.select_split(index);
+        self.request_preview(cx);
+        cx.notify();
+    }
+
+    pub fn select_dataset_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.browser.select_image(index) {
+            self.request_preview(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn step_dataset_image(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.browser.step_image(delta) {
+            self.request_preview(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_dataset_boxes(&mut self, cx: &mut Context<Self>) {
+        self.browser.show_boxes = !self.browser.show_boxes;
+        self.request_preview(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_dataset_masks(&mut self, cx: &mut Context<Self>) {
+        self.browser.show_masks = !self.browser.show_masks;
+        self.request_preview(cx);
+        cx.notify();
+    }
+
     // --- действия интерфейса ---
 
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            if page == Page::Dataset {
+                self.ensure_viewer_loaded(cx);
+            }
             cx.notify();
         }
     }
@@ -604,6 +804,7 @@ impl VisualApp {
     fn content(&self, cx: &mut Context<Self>) -> Div {
         let page = match self.page {
             Page::Models => models_page(self, cx),
+            Page::Dataset => dataset_page(self, cx),
             Page::Training => training_page(self, cx),
             Page::Fps => fps_page(self, cx),
         };

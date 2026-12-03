@@ -5891,8 +5891,10 @@ name = "visual_app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "image",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

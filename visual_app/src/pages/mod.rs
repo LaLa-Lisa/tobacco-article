@@ -1,9 +1,11 @@
 //! Страницы приложения и общие для них элементы строки задачи.
 
+pub mod dataset;
 pub mod fps;
 pub mod models;
 pub mod training;
 
+pub use dataset::dataset_page;
 pub use fps::fps_page;
 pub use models::models_page;
 pub use training::training_page;

@@ -10,16 +10,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Models,
+    Dataset,
     Training,
     Fps,
 }
 
 impl Page {
-    pub const ALL: [Page; 3] = [Page::Models, Page::Training, Page::Fps];
+    pub const ALL: [Page; 4] = [Page::Models, Page::Dataset, Page::Training, Page::Fps];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Models => "Модели",
+            Page::Dataset => "Датасет",
             Page::Training => "Обучение",
             Page::Fps => "Замер FPS",
         }
@@ -28,6 +30,7 @@ impl Page {
     pub fn subtitle(self) -> &'static str {
         match self {
             Page::Models => "Доступные детекторы из реестра MODELS_REGESTRY",
+            Page::Dataset => "Просмотр изображений датасета, боксов и масок",
             Page::Training => "Очередь обучения выбранных моделей",
             Page::Fps => "Измерение FPS и задержки выбранных моделей",
         }
@@ -173,6 +176,7 @@ pub enum DiscoveryState {
 pub struct Settings {
     pub python: Option<String>,
     pub dataset: Option<String>,
+    pub viewer_dataset: Option<String>,
     pub images: Option<String>,
     pub epochs: u32,
     pub image_size: u32,
@@ -188,6 +192,7 @@ impl Default for Settings {
         Self {
             python: None,
             dataset: None,
+            viewer_dataset: None,
             images: None,
             epochs: 5,
             image_size: 640,
@@ -216,6 +221,12 @@ impl Settings {
 
     pub fn dataset_path(&self) -> Option<&str> {
         self.dataset.as_deref().filter(|value| !value.is_empty())
+    }
+
+    pub fn viewer_dataset_path(&self) -> Option<&str> {
+        self.viewer_dataset
+            .as_deref()
+            .filter(|value| !value.is_empty())
     }
 
     pub fn images_path(&self) -> Option<&str> {
@@ -479,6 +490,7 @@ mod tests {
             epochs: 12,
             image_size: 960,
             fps_device: "cuda:0".into(),
+            viewer_dataset: Some("data/viewer/data.yaml".into()),
             ..Settings::default()
         };
         let raw = serde_json::to_string(&settings).unwrap();
@@ -486,6 +498,10 @@ mod tests {
         assert_eq!(restored.epochs, 12);
         assert_eq!(restored.image_size, 960);
         assert_eq!(restored.fps_device, "cuda:0");
+        assert_eq!(
+            restored.viewer_dataset_path(),
+            Some("data/viewer/data.yaml")
+        );
     }
 
     #[test]
