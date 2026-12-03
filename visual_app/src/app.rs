@@ -1,6 +1,6 @@
 //! Корневое представление: состояние, очередь задач и переключение страниц.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -12,7 +12,9 @@ use gpui::{
 use serde_json::Value;
 
 use crate::bridge::{self, AppEvent, BridgeEvent};
-use crate::dataset::{self, Browser, DatasetData, LoadState, PreviewImage, PreviewKey};
+use crate::dataset::{
+    self, Browser, DatasetData, GALLERY_COLUMNS, LoadState, PreviewImage, PreviewKey,
+};
 use crate::pages::{dataset_page, fps_page, models_page, training_page};
 use crate::state::{
     Action, Discovery, DiscoveryState, JobState, ModelInfo, Page, Phase, Settings,
@@ -37,10 +39,10 @@ pub struct VisualApp {
     pub queue: VecDeque<String>,
     pub running: Option<Running>,
     pub python: std::path::PathBuf,
-    /// Страница «Датасет»: разобранный датасет, кадр и переключатели.
+    /// Страница «Датасет»: разобранный датасет, кэш карточек и переключатели.
     pub browser: Browser,
     dataset_generation: u64,
-    preview_generation: u64,
+    preview_epoch: u64,
     events: mpsc::Receiver<AppEvent>,
     sender: mpsc::Sender<AppEvent>,
 }
@@ -64,7 +66,7 @@ impl VisualApp {
             python,
             browser: Browser::default(),
             dataset_generation: 0,
-            preview_generation: 0,
+            preview_epoch: 0,
             events,
             sender,
         };
@@ -97,6 +99,7 @@ impl VisualApp {
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
+        self.sync_gallery_previews(cx);
         if changed {
             cx.notify();
         }
@@ -126,6 +129,7 @@ impl VisualApp {
                         self.discovery = DiscoveryState::Ready(discovery);
                         if self.page == Page::Dataset {
                             self.ensure_viewer_loaded(cx);
+                            self.sync_gallery_previews(cx);
                         }
                     }
                     Err(message) => self.discovery = DiscoveryState::Failed(message),
@@ -134,7 +138,11 @@ impl VisualApp {
             }
             AppEvent::Job { key, event } => self.handle_job_event(&key, event, cx),
             AppEvent::Dataset { token, result } => self.handle_dataset(token, result, cx),
-            AppEvent::Preview { token, result } => self.handle_preview(token, result, cx),
+            AppEvent::GalleryPreview {
+                epoch,
+                key,
+                result,
+            } => self.handle_gallery_preview(epoch, key, result, cx),
         }
     }
 
@@ -237,13 +245,12 @@ impl VisualApp {
         if token != self.dataset_generation {
             return false;
         }
+        self.drop_gallery_previews(cx);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
         match result {
             Ok(data) => {
-                if let Some(old) = self.browser.take_preview_image() {
-                    cx.drop_image(old, None);
-                }
                 self.browser.set_data(data);
-                self.request_preview(cx);
+                self.sync_gallery_previews(cx);
             }
             Err(message) => self.browser.fail(message),
         }
@@ -251,18 +258,16 @@ impl VisualApp {
         true
     }
 
-    fn handle_preview(
+    fn handle_gallery_preview(
         &mut self,
-        token: u64,
+        epoch: u64,
+        key: PreviewKey,
         result: Result<PreviewImage, String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if token != self.preview_generation {
+        if epoch != self.preview_epoch {
             return false;
         }
-        let Some(key) = self.browser.preview_key() else {
-            return false;
-        };
         match result {
             Ok(preview) => self.browser.finish_preview(key, preview),
             Err(message) => self.browser.fail_preview(key, message),
@@ -271,11 +276,16 @@ impl VisualApp {
         true
     }
 
+    fn drop_gallery_previews(&mut self, cx: &mut Context<Self>) {
+        for image in self.browser.clear_previews() {
+            cx.drop_image(image, None);
+        }
+    }
+
     /// Перечитывает датасет по пути из настроек; работа идёт в фоновом потоке.
     pub fn load_viewer_dataset(&mut self, cx: &mut Context<Self>) {
-        if let Some(old) = self.browser.take_preview_image() {
-            cx.drop_image(old, None);
-        }
+        self.drop_gallery_previews(cx);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
         let Some(path) = self.settings.viewer_dataset_path().map(PathBuf::from) else {
             self.browser.clear();
             cx.notify();
@@ -335,31 +345,59 @@ impl VisualApp {
         .detach();
     }
 
-    /// Запускает отрисовку текущего кадра, если он ещё не готов с этими флагами.
-    pub fn request_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = self.browser.current_image().cloned() else {
+    /// Догружает карточки для видимых строк галереи и вытесняет дальние.
+    fn sync_gallery_previews(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Dataset {
+            return;
+        }
+        let Some(images) = self.browser.split().map(|split| split.images.clone()) else {
             return;
         };
+        let count = images.len();
+        if count == 0 {
+            return;
+        }
+        let rows = self.browser.visible_rows();
+        let start = rows.start.saturating_mul(GALLERY_COLUMNS).min(count);
+        let end = rows
+            .end
+            .saturating_mul(GALLERY_COLUMNS)
+            .min(count)
+            .max(start);
+        let request_start = start.saturating_sub(2);
+        let request_end = (end + 2).min(count);
         let options = self.browser.options();
-        let key = PreviewKey {
-            image: item.image.clone(),
-            options,
-        };
-        if self.browser.preview_is(&key) {
-            return;
+
+        let mut missing = Vec::new();
+        for index in request_start..request_end {
+            let key = PreviewKey {
+                image: images[index].image.clone(),
+                options,
+            };
+            if !self.browser.has_preview(&key) {
+                missing.push((key, images[index].clone()));
+            }
         }
-        self.preview_generation = self.preview_generation.wrapping_add(1);
-        let token = self.preview_generation;
-        if let Some(old) = self.browser.take_preview_image() {
-            cx.drop_image(old, None);
+
+        let keep_start = start.saturating_sub(4);
+        let keep_end = (end + 4).min(count);
+        let keep: HashSet<PathBuf> = images[keep_start..keep_end]
+            .iter()
+            .map(|item| item.image.clone())
+            .collect();
+        for image in self.browser.evict_outside(&keep) {
+            cx.drop_image(image, None);
         }
-        self.browser.begin_preview(key);
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            let result = dataset::render_preview(&item, options);
-            let _ = sender.send(AppEvent::Preview { token, result });
-        });
-        cx.notify();
+
+        for (key, item) in missing.into_iter().take(4) {
+            self.browser.mark_loading(key.clone());
+            let epoch = self.preview_epoch;
+            let sender = self.sender.clone();
+            std::thread::spawn(move || {
+                let result = dataset::render_preview(&item, options);
+                let _ = sender.send(AppEvent::GalleryPreview { epoch, key, result });
+            });
+        }
     }
 
     pub fn select_dataset_split(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -372,37 +410,26 @@ impl VisualApp {
         if !valid {
             return;
         }
-        if let Some(old) = self.browser.take_preview_image() {
-            cx.drop_image(old, None);
-        }
+        self.drop_gallery_previews(cx);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.browser.select_split(index);
-        self.request_preview(cx);
+        self.sync_gallery_previews(cx);
         cx.notify();
-    }
-
-    pub fn select_dataset_image(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.browser.select_image(index) {
-            self.request_preview(cx);
-            cx.notify();
-        }
-    }
-
-    pub fn step_dataset_image(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.browser.step_image(delta) {
-            self.request_preview(cx);
-            cx.notify();
-        }
     }
 
     pub fn toggle_dataset_boxes(&mut self, cx: &mut Context<Self>) {
         self.browser.show_boxes = !self.browser.show_boxes;
-        self.request_preview(cx);
+        self.drop_gallery_previews(cx);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.sync_gallery_previews(cx);
         cx.notify();
     }
 
     pub fn toggle_dataset_masks(&mut self, cx: &mut Context<Self>) {
         self.browser.show_masks = !self.browser.show_masks;
-        self.request_preview(cx);
+        self.drop_gallery_previews(cx);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.sync_gallery_previews(cx);
         cx.notify();
     }
 
@@ -413,6 +440,7 @@ impl VisualApp {
             self.page = page;
             if page == Page::Dataset {
                 self.ensure_viewer_loaded(cx);
+                self.sync_gallery_previews(cx);
             }
             cx.notify();
         }

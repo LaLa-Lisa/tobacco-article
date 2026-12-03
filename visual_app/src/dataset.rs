@@ -4,11 +4,12 @@
 //! напрямую, а предпросмотр собирается в фоновом потоке и передаётся в интерфейс
 //! как `RenderImage`. Поэтому переключение боксов и масок не зависит от моста.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::RenderImage;
 use image::{
@@ -17,6 +18,12 @@ use image::{
 
 pub const IMAGE_SUFFIXES: [&str; 8] =
     [".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif"];
+
+/// Сколько карточек в строке галереи и какая у строки высота.
+pub const GALLERY_COLUMNS: usize = 2;
+pub const GALLERY_ROW_HEIGHT: f32 = 360.0;
+/// Объединённая выборка для прокрутки всего датасета.
+pub const ALL_SPLIT_NAME: &str = "все";
 
 /// Длинная сторона предпросмотра: дальше изображение всё равно ужимается окном.
 const PREVIEW_MAX_SIDE: u32 = 1280;
@@ -57,10 +64,6 @@ impl DatasetImage {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.image.display().to_string())
     }
-
-    pub fn annotations(&self) -> usize {
-        self.boxes + self.polygons
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +89,13 @@ pub struct DatasetData {
 
 impl DatasetData {
     pub fn total_images(&self) -> usize {
+        if let Some(all) = self
+            .splits
+            .iter()
+            .find(|split| split.name == ALL_SPLIT_NAME)
+        {
+            return all.count();
+        }
         self.splits.iter().map(SplitData::count).sum()
     }
 
@@ -94,13 +104,13 @@ impl DatasetData {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Default)]
 pub struct PreviewOptions {
     pub boxes: bool,
     pub masks: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PreviewKey {
     pub image: PathBuf,
     pub options: PreviewOptions,
@@ -123,13 +133,11 @@ pub enum LoadState {
     Failed(String),
 }
 
-#[derive(Default)]
-pub enum PreviewState {
-    #[default]
-    Empty,
-    Loading(PreviewKey),
+/// Состояние одной карточки галереи.
+#[derive(Clone, Debug)]
+pub enum PreviewSlot {
+    Loading,
     Ready {
-        key: PreviewKey,
         image: Arc<RenderImage>,
         source_width: u32,
         source_height: u32,
@@ -137,14 +145,16 @@ pub enum PreviewState {
     Failed(String),
 }
 
-/// Состояние страницы: загруженный датасет, выбранная выборка, кадр и переключатели.
+/// Состояние страницы: загруженный датасет, выборка, кэш карточек и переключатели.
 pub struct Browser {
     pub state: LoadState,
     pub split: usize,
-    pub selected: usize,
     pub show_boxes: bool,
     pub show_masks: bool,
-    pub preview: PreviewState,
+    /// Готовые карточки для текущих переключателей.
+    pub previews: HashMap<PreviewKey, PreviewSlot>,
+    /// Какие строки галереи сейчас видны; обновляет сама галерея.
+    pub visible_shared: Arc<Mutex<Range<usize>>>,
 }
 
 impl Default for Browser {
@@ -152,10 +162,10 @@ impl Default for Browser {
         Self {
             state: LoadState::Empty,
             split: 0,
-            selected: 0,
             show_boxes: true,
             show_masks: true,
-            preview: PreviewState::Empty,
+            previews: HashMap::new(),
+            visible_shared: Arc::new(Mutex::new(0..GALLERY_COLUMNS)),
         }
     }
 }
@@ -174,18 +184,19 @@ impl Browser {
 
     pub fn set_data(&mut self, data: DatasetData) {
         self.split = data
-            .split_index("val")
+            .split_index(ALL_SPLIT_NAME)
+            .or_else(|| data.split_index("val"))
             .or_else(|| data.split_index("valid"))
             .or_else(|| data.split_index("train"))
             .unwrap_or(0);
-        self.selected = 0;
         self.state = LoadState::Ready(data);
-        self.preview = PreviewState::Empty;
+        self.previews.clear();
+        self.reset_visible();
     }
 
     pub fn fail(&mut self, message: String) {
         self.state = LoadState::Failed(message);
-        self.preview = PreviewState::Empty;
+        self.previews.clear();
     }
 
     pub fn data(&self) -> Option<&DatasetData> {
@@ -199,11 +210,6 @@ impl Browser {
         self.data().and_then(|data| data.splits.get(self.split))
     }
 
-    pub fn current_image(&self) -> Option<&DatasetImage> {
-        let split = self.split()?;
-        split.images.get(self.selected)
-    }
-
     pub fn options(&self) -> PreviewOptions {
         PreviewOptions {
             boxes: self.show_boxes,
@@ -211,65 +217,72 @@ impl Browser {
         }
     }
 
-    pub fn preview_key(&self) -> Option<PreviewKey> {
-        self.current_image().map(|image| PreviewKey {
-            image: image.image.clone(),
-            options: self.options(),
-        })
+    pub fn visible_rows(&self) -> Range<usize> {
+        self.visible_shared
+            .lock()
+            .map(|visible| visible.clone())
+            .unwrap_or(0..GALLERY_COLUMNS)
     }
 
-    /// Уже загружен или загружается ли этот кадр с этими переключателями.
-    pub fn preview_is(&self, key: &PreviewKey) -> bool {
-        match &self.preview {
-            PreviewState::Loading(current) => current == key,
-            PreviewState::Ready { key: current, .. } => current == key,
-            PreviewState::Failed(_) | PreviewState::Empty => false,
+    pub fn reset_visible(&self) {
+        if let Ok(mut visible) = self.visible_shared.lock() {
+            *visible = 0..GALLERY_COLUMNS;
         }
     }
 
-    pub fn preview_ready(&self) -> Option<(&Arc<RenderImage>, u32, u32)> {
-        match &self.preview {
-            PreviewState::Ready {
-                image,
-                source_width,
-                source_height,
-                ..
-            } => Some((image, *source_width, *source_height)),
-            _ => None,
-        }
+    pub fn has_preview(&self, key: &PreviewKey) -> bool {
+        self.previews.contains_key(key)
     }
 
-    pub fn begin_preview(&mut self, key: PreviewKey) {
-        self.preview = PreviewState::Loading(key);
-    }
-
-    /// Забирает текущую картинку, чтобы вызывающий код мог освободить её текстуру.
-    pub fn take_preview_image(&mut self) -> Option<Arc<RenderImage>> {
-        match std::mem::replace(&mut self.preview, PreviewState::Empty) {
-            PreviewState::Ready { image, .. } => Some(image),
-            _ => None,
-        }
+    pub fn mark_loading(&mut self, key: PreviewKey) {
+        self.previews.insert(key, PreviewSlot::Loading);
     }
 
     pub fn finish_preview(&mut self, key: PreviewKey, preview: PreviewImage) {
-        if let PreviewState::Loading(current) = &self.preview {
-            if current == &key {
-                self.preview = PreviewState::Ready {
-                    key,
+        if matches!(self.previews.get(&key), Some(PreviewSlot::Loading)) {
+            self.previews.insert(
+                key,
+                PreviewSlot::Ready {
                     image: preview.image,
                     source_width: preview.source_width,
                     source_height: preview.source_height,
-                };
-            }
+                },
+            );
         }
     }
 
     pub fn fail_preview(&mut self, key: PreviewKey, message: String) {
-        if let PreviewState::Loading(current) = &self.preview {
-            if current == &key {
-                self.preview = PreviewState::Failed(message);
+        if matches!(self.previews.get(&key), Some(PreviewSlot::Loading)) {
+            self.previews.insert(key, PreviewSlot::Failed(message));
+        }
+    }
+
+    /// Убирает все карточки; готовые изображения возвращаются, чтобы освободить текстуры.
+    pub fn clear_previews(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = Vec::new();
+        for (_, slot) in self.previews.drain() {
+            if let PreviewSlot::Ready { image, .. } = slot {
+                images.push(image);
             }
         }
+        images
+    }
+
+    /// Оставляет только карточки из окна видимости.
+    pub fn evict_outside(&mut self, keep: &HashSet<PathBuf>) -> Vec<Arc<RenderImage>> {
+        let remove: Vec<PreviewKey> = self
+            .previews
+            .keys()
+            .filter(|key| !keep.contains(&key.image))
+            .cloned()
+            .collect();
+        let mut images = Vec::new();
+        for key in remove {
+            if let Some(PreviewSlot::Ready { image, .. }) = self.previews.remove(&key) {
+                images.push(image);
+            }
+        }
+        images
     }
 
     pub fn select_split(&mut self, index: usize) -> bool {
@@ -281,30 +294,7 @@ impl Browser {
             return false;
         }
         self.split = index;
-        self.selected = 0;
-        self.preview = PreviewState::Empty;
-        true
-    }
-
-    pub fn select_image(&mut self, index: usize) -> bool {
-        let total = self.split().map(SplitData::count).unwrap_or(0);
-        if index >= total || self.selected == index {
-            return false;
-        }
-        self.selected = index;
-        true
-    }
-
-    pub fn step_image(&mut self, delta: isize) -> bool {
-        let total = self.split().map(SplitData::count).unwrap_or(0);
-        if total == 0 {
-            return false;
-        }
-        let target = (self.selected as isize + delta).clamp(0, total as isize - 1) as usize;
-        if target == self.selected {
-            return false;
-        }
-        self.selected = target;
+        self.reset_visible();
         true
     }
 }
@@ -329,12 +319,33 @@ pub fn load(source: &Path) -> Result<DatasetData, String> {
             root.display()
         ));
     }
+    append_all_split(&mut splits);
     Ok(DatasetData {
         root,
         class_names: yaml.class_names(),
         splits,
         warnings,
     })
+}
+
+/// Добавляет объединённую выборку, чтобы можно было прокрутить весь датасет.
+fn append_all_split(splits: &mut Vec<SplitData>) {
+    if splits.len() < 2 || splits.iter().any(|split| split.name == ALL_SPLIT_NAME) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut images = Vec::new();
+    for split in splits.iter() {
+        for image in split.images.iter() {
+            if seen.insert(image.image.clone()) {
+                images.push(image.clone());
+            }
+        }
+    }
+    splits.push(SplitData {
+        name: ALL_SPLIT_NAME.to_string(),
+        images: Arc::new(images),
+    });
 }
 
 fn resolve_source(source: &Path) -> Result<(DataYaml, PathBuf), String> {
@@ -1409,9 +1420,14 @@ names:
         fs::write(dir.path().join("val.txt"), "./images/a.png\n").unwrap();
 
         let dataset = load(dir.path()).expect("каталог без data.yaml");
-        let names: Vec<&str> = dataset.splits.iter().map(|split| split.name.as_str()).collect();
-        assert_eq!(names, vec!["train", "val"]);
-        assert_eq!(dataset.total_images(), 2);
+        let names: Vec<&str> = dataset
+            .splits
+            .iter()
+            .map(|split| split.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["train", "val", ALL_SPLIT_NAME]);
+        assert_eq!(dataset.total_images(), 1);
+        assert_eq!(dataset.splits.last().unwrap().count(), 1);
 
         let list = load(&dir.path().join("train.txt")).expect("один список изображений");
         assert_eq!(list.splits.len(), 1);

@@ -11,7 +11,7 @@ use std::thread;
 
 use serde_json::Value;
 
-use crate::dataset::{DatasetData, PreviewImage};
+use crate::dataset::{DatasetData, PreviewImage, PreviewKey};
 use crate::state::{Action, Discovery, ModelInfo, Settings, file_exists};
 
 #[derive(Debug)]
@@ -38,9 +38,10 @@ pub enum AppEvent {
         token: u64,
         result: Result<DatasetData, String>,
     },
-    /// Готовый кадр предпросмотра или ошибка его отрисовки.
-    Preview {
-        token: u64,
+    /// Готовая карточка галереи или ошибка её отрисовки.
+    GalleryPreview {
+        epoch: u64,
+        key: PreviewKey,
         result: Result<PreviewImage, String>,
     },
 }
