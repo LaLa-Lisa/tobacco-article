@@ -1,0 +1,655 @@
+//! Корневое представление: состояние, очередь задач и переключение страниц.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Context, Div, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Stateful,
+    Styled, Window, div, prelude::*, px,
+};
+use serde_json::Value;
+
+use crate::bridge::{self, AppEvent, BridgeEvent};
+use crate::pages::{fps_page, models_page, training_page};
+use crate::state::{
+    Action, Discovery, DiscoveryState, JobState, ModelInfo, Page, Phase, Settings,
+};
+use crate::theme;
+use crate::widgets::{self, ButtonKind};
+
+/// Запущенный процесс моста; удерживается, чтобы задачу можно было прервать.
+pub struct Running {
+    pub key: String,
+    pub child: Arc<Mutex<std::process::Child>>,
+}
+
+pub struct VisualApp {
+    pub page: Page,
+    pub models: Vec<ModelInfo>,
+    pub discovery: DiscoveryState,
+    pub selected: BTreeSet<String>,
+    pub settings: Settings,
+    pub settings_path: std::path::PathBuf,
+    pub jobs: HashMap<String, JobState>,
+    pub queue: VecDeque<String>,
+    pub running: Option<Running>,
+    pub python: std::path::PathBuf,
+    events: mpsc::Receiver<AppEvent>,
+    sender: mpsc::Sender<AppEvent>,
+}
+
+impl VisualApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let (sender, events) = mpsc::channel();
+        let settings_path = bridge::settings_path();
+        let settings = Settings::load(&settings_path);
+        let python = bridge::python_from(&settings);
+        let app = Self {
+            page: Page::Models,
+            models: Vec::new(),
+            discovery: DiscoveryState::Loading,
+            selected: BTreeSet::new(),
+            settings,
+            settings_path,
+            jobs: HashMap::new(),
+            queue: VecDeque::new(),
+            running: None,
+            python,
+            events,
+            sender,
+        };
+        bridge::spawn_discovery(&app.python, app.sender.clone());
+        app.start_poller(cx);
+        app
+    }
+
+    fn start_poller(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                gpui::Timer::after(Duration::from_millis(120)).await;
+                let alive = this
+                    .update(cx, |this, cx| this.poll(cx))
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => changed |= self.handle_event(event, cx),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn handle_event(&mut self, event: AppEvent, cx: &mut Context<Self>) -> bool {
+        match event {
+            AppEvent::Discovery(result) => {
+                match result {
+                    Ok(discovery) => {
+                        self.python = std::path::PathBuf::from(&discovery.python);
+                        if self.settings.dataset.is_none() {
+                            self.settings.dataset = Some(discovery.dataset.clone());
+                        }
+                        if self.settings.images.is_none() {
+                            self.settings.images = discovery
+                                .images_list
+                                .clone()
+                                .or_else(|| Some(discovery.images_dir.clone()));
+                        }
+                        self.save_settings();
+                        self.models = discovery.models.clone();
+                        self.prune_selection();
+                        self.discovery = DiscoveryState::Ready(discovery);
+                    }
+                    Err(message) => self.discovery = DiscoveryState::Failed(message),
+                }
+                true
+            }
+            AppEvent::Job { key, event } => self.handle_job_event(&key, event, cx),
+        }
+    }
+
+    fn handle_job_event(
+        &mut self,
+        key: &str,
+        event: BridgeEvent,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        let mut finished_key = None;
+        if let Some(job) = self.jobs.get_mut(key) {
+            match event {
+                BridgeEvent::Ready => {}
+                BridgeEvent::Progress {
+                    fraction,
+                    stage,
+                    detail,
+                    indeterminate,
+                } => {
+                    if job.phase == Phase::Queued {
+                        job.phase = Phase::Running;
+                        job.started = Some(Instant::now());
+                    }
+                    job.fraction = fraction;
+                    job.stage = stage;
+                    job.detail = detail;
+                    job.indeterminate = indeterminate;
+                }
+                BridgeEvent::Result(result) => {
+                    job.phase = Phase::Done;
+                    job.fraction = 1.0;
+                    job.indeterminate = false;
+                    job.stage = "Готово".into();
+                    job.result = Some(result);
+                    job.finished = Some(Instant::now());
+                }
+                BridgeEvent::Error(message) => {
+                    job.phase = Phase::Failed;
+                    job.indeterminate = false;
+                    job.error = Some(message);
+                    job.finished = Some(Instant::now());
+                }
+                BridgeEvent::Stderr(line) => {
+                    job.log.push(line);
+                    if job.log.len() > 12 {
+                        job.log.remove(0);
+                    }
+                }
+                BridgeEvent::Exited(code) => {
+                    if self.running.as_ref().map(|running| running.key.as_str()) == Some(key) {
+                        self.running = None;
+                    }
+                    if job.phase.is_active() {
+                        job.finished = Some(Instant::now());
+                        job.indeterminate = false;
+                        if code == Some(0) {
+                            job.phase = Phase::Done;
+                        } else {
+                            job.phase = Phase::Failed;
+                            if job.error.is_none() {
+                                job.error = Some(match code {
+                                    Some(code) => format!("Процесс завершился с кодом {code}"),
+                                    None => "Процесс завершился без кода возврата".into(),
+                                });
+                            }
+                        }
+                    }
+                    finished_key = Some(key.to_string());
+                }
+            }
+        }
+        if finished_key.is_some() {
+            self.start_next();
+        }
+        true
+    }
+
+    fn prune_selection(&mut self) {
+        let known: BTreeSet<String> = self
+            .models
+            .iter()
+            .filter(|model| model.trainable)
+            .map(|model| model.id.clone())
+            .collect();
+        self.selected.retain(|id| known.contains(id));
+    }
+
+    fn save_settings(&self) {
+        self.settings.save(&self.settings_path);
+    }
+
+    // --- действия интерфейса ---
+
+    pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_select(&mut self, id: &str, cx: &mut Context<Self>) {
+        let trainable = self
+            .models
+            .iter()
+            .any(|model| model.id == id && model.trainable);
+        if !trainable {
+            return;
+        }
+        if !self.selected.remove(id) {
+            self.selected.insert(id.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = self
+            .models
+            .iter()
+            .filter(|model| model.trainable)
+            .map(|model| model.id.clone())
+            .collect();
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        cx.notify();
+    }
+
+    pub fn bump_epochs(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.settings.bump_epochs(delta);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn bump_batch(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.settings.bump_batch(delta);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn bump_warmup(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.settings.bump_warmup(delta);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn cycle_image_size(&mut self, cx: &mut Context<Self>) {
+        self.settings.cycle_image_size();
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn cycle_duration(&mut self, cx: &mut Context<Self>) {
+        self.settings.cycle_duration();
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn cycle_device(&mut self, action: Action, cx: &mut Context<Self>) {
+        match action {
+            Action::Train => self.settings.cycle_train_device(),
+            Action::Fps => self.settings.cycle_fps_device(),
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn pick_dataset(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Выберите data.yaml датасета")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.dataset = Some(path.to_string_lossy().into_owned());
+                        this.save_settings();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_images(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Каталог, список или изображение для замера")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.images = Some(path.to_string_lossy().into_owned());
+                        this.save_settings();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn retry_discovery(&mut self, cx: &mut Context<Self>) {
+        self.python = bridge::python_from(&self.settings);
+        self.discovery = DiscoveryState::Loading;
+        bridge::spawn_discovery(&self.python, self.sender.clone());
+        cx.notify();
+    }
+
+    pub fn enqueue(&mut self, action: Action, model_id: &str, cx: &mut Context<Self>) {
+        let key = format!("{}:{}", action.key(), model_id);
+        if let Some(existing) = self.jobs.get(&key) {
+            if existing.phase.is_active() {
+                return;
+            }
+        }
+        let mut job = JobState::new(action, model_id);
+        job.reset();
+        if action == Action::Train {
+            if self.settings.dataset_path().is_none() {
+                job.phase = Phase::Failed;
+                job.error = Some("Не выбран датасет".into());
+                self.jobs.insert(key, job);
+                cx.notify();
+                return;
+            }
+        }
+        self.jobs.insert(key.clone(), job);
+        self.queue.push_back(key);
+        self.start_next();
+        cx.notify();
+    }
+
+    pub fn stop(&mut self, action: Action, model_id: &str, cx: &mut Context<Self>) {
+        let key = format!("{}:{}", action.key(), model_id);
+        self.queue.retain(|queued| queued != &key);
+        if let Some(job) = self.jobs.get_mut(&key) {
+            if job.phase.is_active() {
+                job.phase = Phase::Stopped;
+                job.stage = "Остановлено".into();
+                job.indeterminate = false;
+                job.finished = Some(Instant::now());
+            }
+        }
+        if let Some(running) = &self.running {
+            if running.key == key {
+                if let Ok(mut child) = running.child.lock() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_next(&mut self) {
+        while self.running.is_none() {
+            let Some(key) = self.queue.pop_front() else {
+                return;
+            };
+            let Some((action, model_id)) = self
+                .jobs
+                .get(&key)
+                .filter(|job| job.phase.is_active())
+                .map(|job| (job.action, job.model_id.clone()))
+            else {
+                continue;
+            };
+            let request = bridge::build_request(
+                action,
+                &model_id,
+                &self.settings,
+                self.settings.dataset_path(),
+                self.settings.images_path(),
+            );
+            match bridge::spawn_job(&self.python, &request, key.clone(), self.sender.clone()) {
+                Ok(child) => {
+                    self.running = Some(Running { key: key.clone(), child });
+                    if let Some(job) = self.jobs.get_mut(&key) {
+                        job.phase = Phase::Running;
+                        job.started = Some(Instant::now());
+                        job.stage = "Запуск".into();
+                        job.indeterminate = true;
+                    }
+                }
+                Err(message) => {
+                    if let Some(job) = self.jobs.get_mut(&key) {
+                        job.phase = Phase::Failed;
+                        job.error = Some(message);
+                        job.finished = Some(Instant::now());
+                        job.indeterminate = false;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- выборки для отрисовки ---
+
+    pub fn selected_models(&self) -> Vec<&ModelInfo> {
+        self.models
+            .iter()
+            .filter(|model| self.selected.contains(&model.id))
+            .collect()
+    }
+
+    pub fn job(&self, action: Action, model_id: &str) -> Option<&JobState> {
+        self.jobs
+            .get(&format!("{}:{}", action.key(), model_id))
+    }
+
+    pub fn is_busy(&self, action: Action, model_id: &str) -> bool {
+        self.job(action, model_id)
+            .map(|job| job.phase.is_active())
+            .unwrap_or(false)
+    }
+
+    pub fn discovery_ref(&self) -> Option<&Discovery> {
+        match &self.discovery {
+            DiscoveryState::Ready(discovery) => Some(discovery),
+            _ => None,
+        }
+    }
+
+    // --- отрисовка каркаса ---
+
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let tabs: Vec<Stateful<Div>> = Page::ALL.iter().map(|page| self.tab(*page, cx)).collect();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(64.))
+            .px_6()
+            .border_b_1()
+            .border_color(theme::border())
+            .bg(theme::panel_soft())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(px(8.))
+                            .bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::accent())
+                            .text_color(theme::accent())
+                            .text_xs()
+                            .child("VA"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("visual_app"),
+                            )
+                            .child(widgets::faint("детекторы табака · исследование")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(tabs),
+            )
+            .child(self.header_status())
+    }
+
+    fn tab(&self, page: Page, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.page == page;
+        let base = div()
+            .id(SharedString::from(format!("tab-{}", page.title())))
+            .flex()
+            .items_center()
+            .h(px(30.))
+            .px_3()
+            .rounded(px(7.))
+            .text_sm()
+            .cursor_pointer();
+        let base = if active {
+            base.bg(theme::accent_soft())
+                .text_color(theme::accent())
+                .border_1()
+                .border_color(theme::accent())
+        } else {
+            base.text_color(theme::muted())
+                .hover(|style| style.bg(theme::panel_hi()).text_color(theme::text()))
+        }
+        .on_click(cx.listener(move |this, _, _, cx| this.set_page(page, cx)));
+        base.child(page.title())
+    }
+
+    fn header_status(&self) -> Div {
+        let (color, text) = match &self.discovery {
+            DiscoveryState::Loading => (theme::warn(), "поиск окружения".to_string()),
+            DiscoveryState::Ready(discovery) => (
+                theme::ok(),
+                format!(
+                    "Python {} · torch {}",
+                    discovery.python_version,
+                    discovery.version("torch")
+                ),
+            ),
+            DiscoveryState::Failed(_) => (theme::bad(), "мост недоступен".to_string()),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(widgets::dot(color))
+            .child(widgets::faint(text))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(24.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(format!("выбрано {}", self.selected.len())),
+            )
+    }
+
+    fn error_banner(&self, message: &str, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .p_3()
+            .mb_3()
+            .rounded(px(8.))
+            .bg(theme::bad_soft())
+            .border_1()
+            .border_color(theme::bad())
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::bad())
+                            .child("Не удалось запустить мост"),
+                    )
+                    .child(widgets::faint(message.to_string())),
+            )
+            .child(
+                widgets::button("Повторить", ButtonKind::Ghost, true)
+                    .id("retry-discovery")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_discovery(cx))),
+            )
+    }
+
+    fn content(&self, cx: &mut Context<Self>) -> Div {
+        let page = match self.page {
+            Page::Models => models_page(self, cx),
+            Page::Training => training_page(self, cx),
+            Page::Fps => fps_page(self, cx),
+        };
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .px_6()
+            .py_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .mb_4()
+                    .child(widgets::heading(self.page.title()))
+                    .child(widgets::faint(self.page.subtitle())),
+            );
+        if let DiscoveryState::Failed(message) = &self.discovery {
+            container = container.child(self.error_banner(message, cx));
+        }
+        container.child(page)
+    }
+}
+
+impl Render for VisualApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .child(self.header(cx))
+            .child(self.content(cx))
+    }
+}
+
+/// Значение метрики из результата обучения, если она есть в ответе моста.
+pub fn metric(result: &Value, keys: &[&str]) -> Option<f64> {
+    let metrics = result.get("metrics")?.as_object()?;
+    for key in keys {
+        if let Some(value) = metrics.get(*key).and_then(Value::as_f64) {
+            return Some(value);
+        }
+    }
+    None
+}

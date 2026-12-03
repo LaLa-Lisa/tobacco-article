@@ -1,0 +1,439 @@
+//! Запуск Python-моста и разбор его событий.
+//!
+//! Мост пишет одну JSONL-строку на событие в stdout, поэтому обмен с ним
+//! не требует опроса файлов и одинаково работает для обучения и замера FPS.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+use serde_json::Value;
+
+use crate::state::{Action, Discovery, ModelInfo, Settings, file_exists};
+
+#[derive(Debug)]
+pub enum BridgeEvent {
+    Ready,
+    Progress {
+        fraction: f32,
+        stage: String,
+        detail: String,
+        indeterminate: bool,
+    },
+    Result(Value),
+    Error(String),
+    Stderr(String),
+    Exited(Option<i32>),
+}
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Discovery(Result<Discovery, String>),
+    Job { key: String, event: BridgeEvent },
+}
+
+pub fn app_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub fn repo_root() -> PathBuf {
+    app_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(app_dir)
+}
+
+pub fn bridge_script() -> PathBuf {
+    app_dir().join("bridge").join("main.py")
+}
+
+pub fn settings_path() -> PathBuf {
+    app_dir().join("settings.json")
+}
+
+/// Интерпретатор по умолчанию: окружение ноутбуков, затем python из PATH.
+pub fn default_python() -> PathBuf {
+    if let Ok(value) = std::env::var("VISUAL_APP_PYTHON") {
+        if !value.trim().is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    let venv = repo_root().join(".venv-notebooks");
+    let candidates = [
+        venv.join("Scripts").join("python.exe"),
+        venv.join("bin").join("python"),
+        venv.join("bin").join("python3"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
+}
+
+pub fn python_from(settings: &Settings) -> PathBuf {
+    match settings
+        .python
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        Some(value) => PathBuf::from(value),
+        None => default_python(),
+    }
+}
+
+fn command(python: &Path) -> Command {
+    let mut command = Command::new(python);
+    command
+        .current_dir(repo_root())
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1");
+    command
+}
+
+/// Запрос одной задачи; поля повторяют то, что ожидает bridge/jobs.py.
+pub fn build_request(
+    action: Action,
+    model_id: &str,
+    settings: &Settings,
+    dataset: Option<&str>,
+    images: Option<&str>,
+) -> Value {
+    let config = match action {
+        Action::Train => serde_json::json!({
+            "dataset": dataset,
+            "epochs": settings.epochs,
+            "image_size": settings.image_size,
+            "batch": settings.batch,
+            "device": settings.train_device,
+        }),
+        Action::Fps => serde_json::json!({
+            "images": images,
+            "duration_s": settings.fps_duration,
+            "warmup_frames": settings.fps_warmup,
+            "device": settings.fps_device,
+        }),
+    };
+    serde_json::json!({
+        "action": action.key(),
+        "model_id": model_id,
+        "config": config,
+    })
+}
+
+pub fn parse_event(line: &str) -> Option<BridgeEvent> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let kind = value.get("event")?.as_str()?;
+    match kind {
+        "ready" => Some(BridgeEvent::Ready),
+        "progress" => Some(BridgeEvent::Progress {
+            fraction: value
+                .get("fraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+            stage: value
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            detail: value
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            indeterminate: value
+                .get("indeterminate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        "result" => Some(BridgeEvent::Result(
+            value.get("result").cloned().unwrap_or(Value::Null),
+        )),
+        "error" => {
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("задача завершилась ошибкой")
+                .to_string();
+            Some(BridgeEvent::Error(message))
+        }
+        _ => None,
+    }
+}
+
+/// Запуск задачи; поток-читатель заканчивает работу событием `Exited`.
+pub fn spawn_job(
+    python: &Path,
+    request: &Value,
+    key: String,
+    sender: mpsc::Sender<AppEvent>,
+) -> Result<Arc<Mutex<Child>>, String> {
+    let payload = serde_json::to_vec(request)
+        .map_err(|error| format!("Не удалось сериализовать запрос: {error}"))?;
+    let mut child = command(python)
+        .arg("-u")
+        .arg(bridge_script())
+        .arg("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "Не удалось запустить Python «{}»: {error}. Укажите интерпретатор в настройках \
+                 или переменной VISUAL_APP_PYTHON.",
+                python.display()
+            )
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload)
+            .map_err(|error| format!("Не удалось передать запрос мосту: {error}"))?;
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let handle = Arc::new(Mutex::new(child));
+
+    if let Some(stdout) = stdout {
+        let sender = sender.clone();
+        let key = key.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(event) = parse_event(&line) {
+                    let _ = sender.send(AppEvent::Job {
+                        key: key.clone(),
+                        event,
+                    });
+                }
+            }
+        });
+    }
+
+    if let Some(stderr) = stderr {
+        let sender = sender.clone();
+        let key = key.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = sender.send(AppEvent::Job {
+                    key: key.clone(),
+                    event: BridgeEvent::Stderr(line),
+                });
+            }
+        });
+    }
+
+    // Чтение stdout завершается по EOF, поэтому код возврата приходит последним
+    // и не может обогнать события панели прогресса.
+    let waiter = handle.clone();
+    thread::spawn(move || {
+        let code = waiter
+            .lock()
+            .ok()
+            .and_then(|mut child| child.wait().ok())
+            .and_then(|status| status.code());
+        let _ = sender.send(AppEvent::Job {
+            key,
+            event: BridgeEvent::Exited(code),
+        });
+    });
+
+    Ok(handle)
+}
+
+/// Обнаружение окружения выполняется в фоне: импорт библиотек может быть долгим.
+pub fn spawn_discovery(python: &Path, sender: mpsc::Sender<AppEvent>) {
+    let python = python.to_path_buf();
+    thread::spawn(move || {
+        let result = run_discovery(&python);
+        let _ = sender.send(AppEvent::Discovery(result));
+    });
+}
+
+fn run_discovery(python: &Path) -> Result<Discovery, String> {
+    let output = command(python)
+        .arg("-u")
+        .arg(bridge_script())
+        .arg("discovery")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| {
+            format!(
+                "Не удалось запустить Python «{}»: {error}. Укажите интерпретатор в настройках \
+                 или переменной VISUAL_APP_PYTHON.",
+                python.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.lines().rev().take(8).collect::<Vec<_>>().join("\n");
+        return Err(format!(
+            "Мост завершился с кодом {:?}.\n{}",
+            output.status.code(),
+            tail.trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<Discovery>(&raw)
+        .map_err(|error| format!("Не удалось разобрать описание реестра: {error}"))
+}
+
+/// Предупреждения о готовности окружения для выбранной страницы.
+pub fn environment_warnings(discovery: &Discovery, settings: &Settings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match settings.dataset_path() {
+        Some(path) if file_exists(path) => {}
+        Some(path) => warnings.push(format!("Датасет не найден: {}", crate::state::short_path(path))),
+        None => warnings.push(format!(
+            "Датасет не выбран (по умолчанию: {})",
+            crate::state::short_path(&discovery.dataset)
+        )),
+    }
+    if settings.epochs == 0 {
+        warnings.push("Число эпох должно быть положительным".into());
+    }
+    warnings
+}
+
+pub fn fps_warnings(settings: &Settings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match settings.images_path() {
+        Some(path) if Path::new(path).exists() => {}
+        Some(path) => warnings.push(format!(
+            "Источник изображений не найден: {}",
+            crate::state::short_path(path)
+        )),
+        None => warnings.push("Не выбран источник изображений".into()),
+    }
+    warnings
+}
+
+/// Сколько моделей можно обучать по данным реестра.
+#[allow(dead_code)]
+pub fn trainable_count(models: &[ModelInfo]) -> usize {
+    models.iter().filter(|model| model.trainable).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn progress_event_is_parsed() {
+        let line = r#"{"event": "progress", "fraction": 0.42, "stage": "Training", "detail": "эпоха 2 из 5", "indeterminate": false, "elapsed_s": 12.5}"#;
+        match parse_event(line) {
+            Some(BridgeEvent::Progress {
+                fraction,
+                stage,
+                detail,
+                indeterminate,
+            }) => {
+                assert!((fraction - 0.42).abs() < 1e-6);
+                assert_eq!(stage, "Training");
+                assert_eq!(detail, "эпоха 2 из 5");
+                assert!(!indeterminate);
+            }
+            other => panic!("неожиданное событие: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn progress_defaults_are_safe() {
+        match parse_event(r#"{"event": "progress"}"#) {
+            Some(BridgeEvent::Progress {
+                fraction,
+                stage,
+                indeterminate,
+                ..
+            }) => {
+                assert_eq!(fraction, 0.0);
+                assert!(stage.is_empty());
+                assert!(!indeterminate);
+            }
+            other => panic!("неожиданное событие: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn result_and_error_events_are_parsed() {
+        match parse_event(r#"{"event": "result", "ok": true, "result": {"fps": 48.8}}"#) {
+            Some(BridgeEvent::Result(value)) => {
+                assert_eq!(value.get("fps").and_then(Value::as_f64), Some(48.8));
+            }
+            other => panic!("неожиданное событие: {other:?}"),
+        }
+        match parse_event(r#"{"event": "error", "message": "PermissionError: denied"}"#) {
+            Some(BridgeEvent::Error(message)) => {
+                assert!(message.contains("PermissionError"));
+            }
+            other => panic!("неожиданное событие: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn foreign_lines_are_ignored() {
+        assert!(parse_event("").is_none());
+        assert!(parse_event("Traceback (most recent call last):").is_none());
+        assert!(parse_event(r#"{"event": "unknown"}"#).is_none());
+        assert!(parse_event(r#"{"no_event": true}"#).is_none());
+    }
+
+    #[test]
+    fn train_request_uses_common_settings() {
+        let settings = Settings {
+            epochs: 7,
+            image_size: 960,
+            batch: 3,
+            train_device: "cuda:0".into(),
+            ..Settings::default()
+        };
+        let request = build_request(Action::Train, "yolo26n", &settings, Some("data.yaml"), None);
+        assert_eq!(request["action"], json!("train"));
+        assert_eq!(request["model_id"], json!("yolo26n"));
+        assert_eq!(request["config"]["epochs"], json!(7));
+        assert_eq!(request["config"]["image_size"], json!(960));
+        assert_eq!(request["config"]["batch"], json!(3));
+        assert_eq!(request["config"]["device"], json!("cuda:0"));
+        assert_eq!(request["config"]["dataset"], json!("data.yaml"));
+    }
+
+    #[test]
+    fn fps_request_uses_measurement_settings() {
+        let settings = Settings {
+            fps_duration: 30,
+            fps_warmup: 20,
+            fps_device: "cpu".into(),
+            ..Settings::default()
+        };
+        let request = build_request(Action::Fps, "yolov8n", &settings, None, Some("val.txt"));
+        assert_eq!(request["action"], json!("fps"));
+        assert_eq!(request["config"]["duration_s"], json!(30));
+        assert_eq!(request["config"]["warmup_frames"], json!(20));
+        assert_eq!(request["config"]["images"], json!("val.txt"));
+        assert_eq!(request["config"]["device"], json!("cpu"));
+    }
+
+    #[test]
+    fn environment_paths_are_absolute_by_default() {
+        let script = bridge_script();
+        assert!(script.is_absolute());
+        assert!(script.ends_with("main.py"));
+        assert!(repo_root().is_absolute());
+    }
+}
+

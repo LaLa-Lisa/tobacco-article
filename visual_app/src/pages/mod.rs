@@ -1,0 +1,347 @@
+//! Страницы приложения и общие для них элементы строки задачи.
+
+pub mod fps;
+pub mod models;
+pub mod training;
+
+pub use fps::fps_page;
+pub use models::models_page;
+pub use training::training_page;
+
+use gpui::{
+    Context, Div, ParentElement, SharedString, Stateful, Styled, div, prelude::*, px,
+};
+use serde_json::Value;
+
+use crate::app::{VisualApp, metric};
+use crate::state::{Action, JobState, ModelInfo, Page, Phase};
+use crate::theme;
+use crate::widgets::{self, ButtonKind};
+
+pub fn scroll_area(id: &str) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id.to_string()))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .flex_1()
+        .min_h_0()
+        .pr_2()
+        .overflow_y_scroll()
+}
+
+pub fn section_label(text: impl Into<SharedString>, count: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .pb_1()
+        .child(widgets::muted(text.into()))
+        .child(widgets::faint(format!("{count}")))
+}
+
+pub fn warnings(items: &[String]) -> Div {
+    let mut container = div().flex().flex_col().gap_1();
+    for item in items {
+        container = container.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(widgets::dot(theme::warn()))
+                .child(widgets::faint(item.clone())),
+        );
+    }
+    container
+}
+
+pub fn empty_selection(cx: &mut Context<VisualApp>, action: Action) -> Div {
+    let title = match action {
+        Action::Train => "Нет моделей для обучения",
+        Action::Fps => "Нет моделей для замера",
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .h(px(260.))
+        .child(widgets::heading(title))
+        .child(widgets::faint(
+            "Отметьте модели на вкладке «Модели», затем вернитесь сюда",
+        ))
+        .child(
+            widgets::button("Перейти к выбору", ButtonKind::Primary, true)
+                .id(SharedString::from(format!(
+                    "goto-models-{}",
+                    action.key()
+                )))
+                .on_click(
+                    cx.listener(|this, _, _, cx| this.set_page(Page::Models, cx)),
+                ),
+        )
+}
+
+/// Строка выбранной модели с кнопкой запуска и полосой прогресса.
+pub fn job_row(
+    app: &VisualApp,
+    action: Action,
+    model: &ModelInfo,
+    cx: &mut Context<VisualApp>,
+) -> Div {
+    let job: Option<&JobState> = app.job(action, &model.id);
+    let phase = job.map(|job| job.phase).unwrap_or(Phase::Idle);
+    let fraction = job.map(|job| job.fraction).unwrap_or(0.0);
+    let indeterminate = job.map(|job| job.indeterminate).unwrap_or(false);
+    let stage = job.map(|job| job.stage.clone()).unwrap_or_default();
+    let detail = job.map(|job| job.detail.clone()).unwrap_or_default();
+    let error = job.and_then(|job| job.error.clone());
+    let result = job.and_then(|job| job.result.clone());
+    let log = job.map(|job| job.log.clone()).unwrap_or_default();
+    let elapsed = job.map(JobState::elapsed_label).unwrap_or_default();
+    let active = phase.is_active();
+
+    let color = match phase {
+        Phase::Running | Phase::Queued => theme::accent(),
+        Phase::Done => theme::ok(),
+        Phase::Failed => theme::bad(),
+        Phase::Stopped => theme::warn(),
+        Phase::Idle => theme::track(),
+    };
+
+    let percentage = job.map(JobState::percent_label).unwrap_or_default();
+    let caption = if active || phase == Phase::Done {
+        format!("{percentage} · {elapsed}")
+    } else {
+        elapsed.clone()
+    };
+    let status_color = match phase {
+        Phase::Failed => theme::bad(),
+        Phase::Done => theme::ok(),
+        Phase::Stopped => theme::warn(),
+        Phase::Running | Phase::Queued => theme::accent(),
+        Phase::Idle => theme::faint(),
+    };
+    let status_text = match (phase, action) {
+        (Phase::Idle, Action::Train) => "готова к обучению".to_string(),
+        (Phase::Idle, Action::Fps) => "готова к замеру".to_string(),
+        (_, _) => job.map(JobState::status_label).unwrap_or_default(),
+    };
+
+    let ready = app.discovery_ref().is_some()
+        && match action {
+            Action::Train => app
+                .settings
+                .dataset_path()
+                .map(|path| std::path::Path::new(path).is_file())
+                .unwrap_or(false),
+            Action::Fps => app
+                .settings
+                .images_path()
+                .map(|path| std::path::Path::new(path).exists())
+                .unwrap_or(false),
+        };
+
+    let (button_label, kind, enabled) = if active {
+        ("Остановить".to_string(), ButtonKind::Danger, true)
+    } else if matches!(phase, Phase::Done | Phase::Failed | Phase::Stopped) {
+        (action.retry_label().to_string(), ButtonKind::Ghost, ready)
+    } else {
+        (action.start_label().to_string(), ButtonKind::Primary, ready)
+    };
+
+    let model_id = model.id.clone();
+    let action_key = action.key();
+    let button_id = format!("run-{action_key}-{model_id}");
+    let handler = cx.listener(move |this, _, _, cx| {
+        if this.is_busy(action, &model_id) {
+            this.stop(action, &model_id, cx);
+        } else {
+            this.enqueue(action, &model_id, cx);
+        }
+    });
+
+    let mut row = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(if active {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(model.id.clone()),
+                                )
+                                .child(widgets::chip(
+                                    model.backend_label(),
+                                    theme::blue(),
+                                    theme::blue_soft(),
+                                ))
+                                .child(widgets::chip(
+                                    model.task_label(),
+                                    theme::violet(),
+                                    theme::accent_soft(),
+                                ))
+                                .child(widgets::faint(model.weights_label())),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(widgets::dot(status_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(status_color)
+                                        .child(status_text),
+                                )
+                                .when(!detail.is_empty(), |element| {
+                                    element.child(widgets::faint(detail.clone()))
+                                }),
+                        ),
+                )
+                .child(
+                    widgets::button(button_label, kind, enabled)
+                        .id(SharedString::from(button_id))
+                        .when(enabled, |element| element.on_click(handler)),
+                ),
+        )
+        .child(widgets::progress_bar(
+            fraction,
+            indeterminate || (active && fraction <= 0.001),
+            color,
+            SharedString::from(format!("bar-{action_key}-{}", model.id)),
+        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(widgets::faint(stage.clone()))
+                .child(widgets::faint(caption)),
+        );
+
+    if let Some(result) = result.as_ref() {
+        row = row.child(result_line(action, result));
+    }
+    if let Some(error) = error.as_ref() {
+        row = row.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.))
+                .bg(theme::bad_soft())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::bad())
+                        .child(error.clone()),
+                ),
+        );
+        if let Some(last) = log.last() {
+            row = row.child(widgets::faint(truncate_line(last, 140)));
+        }
+    }
+    row
+}
+
+fn truncate_line(line: &str, limit: usize) -> String {
+    let cleaned: String = line
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
+    if cleaned.chars().count() <= limit {
+        cleaned
+    } else {
+        let short: String = cleaned.chars().take(limit).collect();
+        format!("{short}…")
+    }
+}
+
+fn result_line(action: Action, result: &Value) -> Div {
+    let text = match action {
+        Action::Train => {
+            let map50 = metric(result, &["metrics/mAP50(B)"]);
+            let map = metric(result, &["metrics/mAP50-95(B)"]);
+            let seconds = result.get("elapsed_s").and_then(Value::as_f64);
+            match (map50, map) {
+                (Some(map50), Some(map)) => format!(
+                    "mAP50 {map50:.3} · mAP50-95 {map:.3} · {} с",
+                    seconds.unwrap_or_default().round() as i64
+                ),
+                _ => {
+                    let runs = result
+                        .get("run_dir")
+                        .and_then(Value::as_str)
+                        .map(crate::state::short_path)
+                        .unwrap_or_else(|| "обучение завершено".into());
+                    format!("запуск сохранён: {runs}")
+                }
+            }
+        }
+        Action::Fps => {
+            let fps = result.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+            let median = result
+                .get("median_ms")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let p95 = result.get("p95_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let device = result
+                .get("device")
+                .and_then(Value::as_str)
+                .unwrap_or("cpu");
+            let weights = match result.get("weights_kind").and_then(Value::as_str) {
+                Some("trained") => "обученные веса",
+                Some("pretrained") => "предобученные веса",
+                Some("downloaded") => "скачанные веса",
+                _ => "веса",
+            };
+            format!(
+                "{fps:.1} FPS · медиана {median:.1} мс · p95 {p95:.1} мс · {device} · {weights}"
+            )
+        }
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(widgets::dot(theme::ok()))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::ok())
+                .child(text),
+        )
+}
