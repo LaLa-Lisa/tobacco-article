@@ -1,7 +1,8 @@
-//! Страница «Модели»: список доступных детекторов с отметками выбора.
+//! Страница «Модели»: компактные карточки доступных детекторов с отметками
+//! выбора, метрикой последнего обучения и сохранённым замером FPS.
 
 use gpui::{
-    Context, Div, ParentElement, SharedString, Stateful, Styled, div, prelude::*, px,
+    Context, Div, ParentElement, SharedString, Stateful, Styled, div, px, prelude::*,
 };
 
 use crate::app::VisualApp;
@@ -10,8 +11,16 @@ use crate::state::{DiscoveryState, ModelInfo};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
-pub fn models_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+/// Минимальное число карточек в строке; на широком окне их становится больше.
+const MIN_COLUMNS: usize = 3;
+const MAX_COLUMNS: usize = 6;
+const TARGET_CARD_WIDTH: f32 = 300.0;
+/// Отступы страницы по горизонтали (px_6 с обеих сторон и место под ползунок).
+const CONTENT_PADDING: f32 = 56.0;
+
+pub fn models_page(app: &VisualApp, viewport_width: f32, cx: &mut Context<VisualApp>) -> Div {
     let page = div().flex().flex_col().flex_1().min_h_0().gap_3();
+    let columns = grid_columns(viewport_width);
 
     let trainable: Vec<&ModelInfo> = app.models.iter().filter(|model| model.trainable).collect();
     let disabled: Vec<&ModelInfo> = app
@@ -98,11 +107,13 @@ pub fn models_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
                     ),
             );
 
-            let mut list = scroll_area("models-scroll")
-                .child(section_label("Можно обучать", trainable.len()));
+            let mut grid = div().grid().grid_cols(columns as u16).gap_2().w_full();
             for model in &trainable {
-                list = list.child(model_row(app, model, cx));
+                grid = grid.child(model_card(app, model, cx));
             }
+            let mut list = scroll_area("models-scroll")
+                .child(section_label("Можно обучать", trainable.len()))
+                .child(grid);
             if trainable.is_empty() {
                 list = list.child(widgets::faint("В реестре нет моделей с поддержкой обучения."));
             }
@@ -110,18 +121,30 @@ pub fn models_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             container = container.child(list);
 
             if !disabled.is_empty() {
+                let mut disabled_grid = div().grid().grid_cols(columns as u16).gap_1().w_full();
+                for model in &disabled {
+                    disabled_grid = disabled_grid.child(disabled_card(model));
+                }
                 container = container.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .max_h(px(150.))
+                        .max_h(px(170.))
+                        .min_h_0()
                         .pt_2()
                         .child(section_label(
                             "Недоступные и отключённые реализации",
                             disabled.len(),
                         ))
-                        .child(disabled_list(&disabled)),
+                        .child(
+                            div()
+                                .id("disabled-models")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(disabled_grid),
+                        ),
                 );
             }
             container
@@ -129,25 +152,23 @@ pub fn models_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     }
 }
 
-fn model_row(app: &VisualApp, model: &ModelInfo, cx: &mut Context<VisualApp>) -> Stateful<Div> {
+/// Число колонок по ширине окна: не меньше трёх, обычно 3–4 на одном экране.
+fn grid_columns(viewport_width: f32) -> usize {
+    let usable = (viewport_width - CONTENT_PADDING).max(0.0);
+    ((usable / TARGET_CARD_WIDTH) as usize).clamp(MIN_COLUMNS, MAX_COLUMNS)
+}
+
+fn model_card(app: &VisualApp, model: &ModelInfo, cx: &mut Context<VisualApp>) -> Stateful<Div> {
     let selected = app.selected.contains(&model.id);
     let id = model.id.clone();
     let row_id = format!("model-{}", model.id);
 
-    let subtitle = match (&model.checkpoint, model.note.is_empty()) {
-        (Some(checkpoint), true) => checkpoint.clone(),
-        (Some(checkpoint), false) => format!("{checkpoint} · {}", model.note),
-        (None, false) => model.note.clone(),
-        (None, true) => "конкретный файл весов не задан".to_string(),
-    };
-
     let base = div()
         .id(SharedString::from(row_id))
         .flex()
-        .items_center()
-        .gap_3()
-        .px_3()
-        .py_2()
+        .flex_col()
+        .gap_1()
+        .p_2()
         .rounded(px(8.))
         .border_1()
         .cursor_pointer()
@@ -160,35 +181,74 @@ fn model_row(app: &VisualApp, model: &ModelInfo, cx: &mut Context<VisualApp>) ->
         base.bg(theme::panel()).border_color(theme::border())
     };
 
-    base.child(widgets::checkbox(selected))
+    let mut card = base
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(widgets::checkbox(selected))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text())
-                                .child(model.id.clone()),
-                        )
-                        .child(backend_chip(model))
-                        .child(widgets::chip(
-                            model.task_label(),
-                            theme::violet(),
-                            theme::accent_soft(),
-                        )),
-                )
-                .child(widgets::faint(subtitle).truncate()),
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .truncate()
+                        .child(model.id.clone()),
+                ),
         )
-        .child(weights_marker(model))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .child(backend_chip(model))
+                .child(widgets::chip(
+                    model.task_label(),
+                    theme::violet(),
+                    theme::accent_soft(),
+                ))
+                .child(weights_marker(model)),
+        );
+
+    if let Some(stats) = stats_row(model) {
+        card = card.child(stats);
+    }
+    card
+}
+
+/// Одна метрика обучения и последний FPS — без лишних чисел на карточке.
+fn stats_row(model: &ModelInfo) -> Option<Div> {
+    if model.metric.is_none() && model.fps.is_none() {
+        // Обученная модель без манифеста запуска: объясняем, почему метрики
+        // нет, вместо пустого места.
+        return model.trained.then(|| {
+            div().flex().items_center().gap_1().child(widgets::chip(
+                "метрика не найдена",
+                theme::faint(),
+                theme::panel_soft(),
+            ))
+        });
+    }
+    let mut row = div().flex().items_center().gap_1().flex_wrap();
+    if let Some(metric) = &model.metric {
+        row = row.child(widgets::chip(
+            metric.label(),
+            theme::ok(),
+            theme::panel_soft(),
+        ));
+    }
+    if let Some(fps) = &model.fps {
+        row = row.child(widgets::chip(
+            fps.label(),
+            theme::blue(),
+            theme::blue_soft(),
+        ));
+    }
+    Some(row)
 }
 
 fn backend_chip(model: &ModelInfo) -> Div {
@@ -215,51 +275,42 @@ fn weights_marker(model: &ModelInfo) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1()
         .child(widgets::dot(color))
         .child(widgets::faint(text))
 }
 
-fn disabled_list(models: &[&ModelInfo]) -> Stateful<Div> {
-    let mut container = div()
-        .id("disabled-models")
+/// Компактная строка отключённой реализации: идентификатор и причина.
+fn disabled_card(model: &ModelInfo) -> Div {
+    div()
         .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll();
-    for model in models {
-        container = container.child(
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .bg(theme::panel_soft())
+        .border_1()
+        .border_color(theme::border())
+        .child(widgets::checkbox(false).opacity(0.35))
+        .child(
             div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_1()
-                .rounded(px(6.))
-                .child(widgets::checkbox(false).opacity(0.35))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .w(px(150.))
-                        .child(widgets::faint(model.id.clone())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(widgets::faint(
-                            model
-                                .blocker()
-                                .unwrap_or("реализация недоступна")
-                                .to_string(),
-                        ))
-                        .truncate(),
-                ),
-        );
-    }
-    container
+                .w(px(96.))
+                .flex_none()
+                .min_w_0()
+                .child(widgets::faint(model.id.clone()))
+                .truncate(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(widgets::faint(
+                    model
+                        .blocker()
+                        .unwrap_or("реализация недоступна")
+                        .to_string(),
+                ))
+                .truncate(),
+        )
 }

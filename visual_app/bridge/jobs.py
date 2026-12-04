@@ -5,14 +5,19 @@
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-from events import Progress, epoch_parser
+from events import Progress, training_parser
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 MAX_IMAGES = 32
+# Последний замер FPS по каждой модели: приложение показывает его на вкладке
+# «Модели», а замеры из разных запусков переживают перезапуск интерфейса.
+FPS_RESULTS = Path(__file__).resolve().parent.parent / "fps_results.json"
 
 
 def _spec(model_id: str):
@@ -49,6 +54,37 @@ def _metrics(values) -> dict:
     return cleaned
 
 
+def _remember_fps(model_id: str, result: dict) -> None:
+    """Сохраняет последний замер, чтобы вкладка «Модели» показывала FPS."""
+    fps = result.get("fps")
+    if not isinstance(fps, (int, float)) or fps != fps:
+        return
+    entries: dict = {}
+    try:
+        raw = json.loads(FPS_RESULTS.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            entries = raw
+    except (OSError, ValueError):
+        entries = {}
+    entries[model_id] = {
+        "fps": fps,
+        "device": result.get("device") or "",
+        "mode": result.get("mode") or "",
+        "weights_kind": result.get("weights_kind") or "",
+        "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        FPS_RESULTS.parent.mkdir(parents=True, exist_ok=True)
+        temporary = FPS_RESULTS.with_suffix(".json.tmp")
+        temporary.write_text(
+            json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        temporary.replace(FPS_RESULTS)
+    except OSError:
+        # История замеров не должна превращать успешный замер в ошибку.
+        pass
+
+
 def train(payload: dict, progress: Progress, tap) -> dict:
     from scripts import common as cmn
     from scripts.backends import get_backend
@@ -82,15 +118,29 @@ def train(payload: dict, progress: Progress, tap) -> dict:
     )
     initial = backend.download(spec)
 
-    tap.on_line = epoch_parser(progress, epochs)
+    tap.on_line = training_parser(progress, epochs)
     progress.update(0.10, stage="Training", detail=f"эпоха 0 из {epochs}", indeterminate=True, force=True)
+    # Оценка остатка считается от старта самого обучения, а не от подготовки.
+    progress.eta_floor = 0.10
     started = time.monotonic()
-    run = backend.train(
-        spec,
-        initial,
-        DatasetSpec(dataset, spec.task),
-        TrainConfig(epochs=epochs, image_size=image_size, batch=batch, device=device, seed=seed),
-    )
+    # Пока провайдер молчит (валидация между эпохами, сохранение весов), полоса
+    # не двигается, но прошедшее время и оценка остатка должны обновляться.
+    stop_heartbeat = threading.Event()
+
+    def heartbeat() -> None:
+        while not stop_heartbeat.wait(1.0):
+            progress.update()
+
+    threading.Thread(target=heartbeat, daemon=True, name="train-heartbeat").start()
+    try:
+        run = backend.train(
+            spec,
+            initial,
+            DatasetSpec(dataset, spec.task),
+            TrainConfig(epochs=epochs, image_size=image_size, batch=batch, device=device, seed=seed),
+        )
+    finally:
+        stop_heartbeat.set()
     progress.update(1.0, stage="Done", detail="обучение завершено", indeterminate=False, force=True)
     return {
         "model_id": spec.id,
@@ -227,7 +277,7 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
 
     summary = run["summary"]
     progress.update(1.0, stage="Done", detail="замер завершён", indeterminate=False, force=True)
-    return {
+    result = {
         "model_id": spec.id,
         "device": metrics.device,
         "weights": str(artifacts.checkpoint),
@@ -243,6 +293,8 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
         "duration_s": duration,
         "mode": run.get("mode"),
     }
+    _remember_fps(spec.id, result)
+    return result
 
 
 def run(payload: dict, progress: Progress, tap) -> dict:

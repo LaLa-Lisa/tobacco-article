@@ -4,7 +4,7 @@ use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px, prelude::
 
 use crate::app::VisualApp;
 use crate::bridge;
-use crate::pages::{empty_selection, job_row, scroll_area, warnings};
+use crate::pages::{device_picker, empty_selection, job_row, scroll_area, warnings};
 use crate::state::{Action, Page};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
@@ -98,24 +98,7 @@ fn settings_bar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             app.settings.fps_warmup > 1,
             app.settings.fps_warmup < 500,
         ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(widgets::faint("Устройство"))
-                .child(
-                    widgets::chip(
-                        app.settings.fps_device.clone(),
-                        theme::accent(),
-                        theme::accent_soft(),
-                    )
-                    .id("fps-device")
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::panel_hi()))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_device(Action::Fps, cx))),
-                ),
-        )
+        .child(device_picker(app, Action::Fps, cx))
         .child(
             div()
                 .flex()

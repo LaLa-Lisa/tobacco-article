@@ -16,7 +16,7 @@ use gpui::{
 use serde_json::Value;
 
 use crate::app::{VisualApp, metric};
-use crate::state::{Action, JobState, ModelInfo, Page, Phase};
+use crate::state::{Action, DeviceState, JobState, ModelInfo, Page, Phase};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
@@ -56,6 +56,102 @@ pub fn warnings(items: &[String]) -> Div {
         );
     }
     container
+}
+
+/// Выбор устройства из списка, который перечисляет мост отдельной командой.
+pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp>) -> Div {
+    let current = match action {
+        Action::Train => app.settings.train_device.clone(),
+        Action::Fps => app.settings.fps_device.clone(),
+    };
+    let mut options: Vec<(String, String)> = Vec::new();
+    let mut note: Option<String> = None;
+    match &app.devices {
+        DeviceState::Loading => note = Some("поиск доступных устройств…".into()),
+        DeviceState::Failed(message) => note = Some(message.clone()),
+        DeviceState::Ready(catalog) => {
+            for device in &catalog.devices {
+                options.push((device.id.clone(), device.label()));
+            }
+            if let Some(error) = catalog.error.as_deref() {
+                note = Some(error.to_string());
+            } else if !catalog.cuda {
+                note = Some("CUDA недоступна — доступен только CPU".into());
+            }
+        }
+    }
+    if !options.iter().any(|(id, _)| id == &current) {
+        options.insert(0, (current.clone(), format!("{current} · недоступно")));
+    }
+
+    let mut row = div().flex().items_center().gap_1().flex_wrap();
+    for (id, label) in options {
+        let active = id == current;
+        let target = id.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "device-{}-{}",
+                    action.key(),
+                    id
+                )))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(26.))
+                .px_2()
+                .rounded(px(6.))
+                .border_1()
+                .text_xs()
+                .cursor_pointer()
+                .bg(if active {
+                    theme::accent_soft()
+                } else {
+                    theme::panel_soft()
+                })
+                .text_color(if active {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                })
+                .border_color(if active {
+                    theme::accent()
+                } else {
+                    theme::border()
+                })
+                .hover(|style| style.bg(theme::panel_hi()))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.select_device(action, target.clone(), cx)
+                    }),
+                )
+                .child(widgets::checkbox(active))
+                .child(label),
+        );
+    }
+
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(widgets::faint("Устройство"))
+        .child(row);
+    if let Some(note) = note {
+        let mut line = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(widgets::faint(note).truncate());
+        if matches!(app.devices, DeviceState::Failed(_)) {
+            line = line.child(
+                widgets::button("Повторить", ButtonKind::Ghost, true)
+                    .id(SharedString::from(format!("refresh-devices-{}", action.key())))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
+            );
+        }
+        block = block.child(line);
+    }
+    block
 }
 
 pub fn empty_selection(cx: &mut Context<VisualApp>, action: Action) -> Div {
@@ -103,6 +199,7 @@ pub fn job_row(
     let result = job.and_then(|job| job.result.clone());
     let log = job.map(|job| job.log.clone()).unwrap_or_default();
     let elapsed = job.map(JobState::elapsed_label).unwrap_or_default();
+    let eta = job.and_then(JobState::eta_label);
     let active = phase.is_active();
 
     let color = match phase {
@@ -114,11 +211,21 @@ pub fn job_row(
     };
 
     let percentage = job.map(JobState::percent_label).unwrap_or_default();
-    let caption = if active || phase == Phase::Done {
-        format!("{percentage} · {elapsed}")
-    } else {
-        elapsed.clone()
-    };
+    let mut caption_parts: Vec<String> = Vec::new();
+    if active || phase == Phase::Done {
+        caption_parts.push(percentage);
+    }
+    if !elapsed.is_empty() {
+        caption_parts.push(if active {
+            format!("прошло {elapsed}")
+        } else {
+            elapsed.clone()
+        });
+    }
+    if let Some(eta) = eta {
+        caption_parts.push(format!("осталось ≈ {eta}"));
+    }
+    let caption = caption_parts.join(" · ");
     let status_color = match phase {
         Phase::Failed => theme::bad(),
         Phase::Done => theme::ok(),

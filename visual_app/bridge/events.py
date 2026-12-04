@@ -18,6 +18,8 @@ import traceback
 # Строка вида "12/50" встречается и в таблице эпох Ultralytics, и в полосе
 # прогресса RF-DETR; знаменатель сверяется с запрошенным числом эпох.
 FRACTION = re.compile(r"(?<!\d)(\d{1,5})\s*/\s*(\d{1,5})(?!\d)")
+# tqdm перерисовывает строку через CR и стирает её управляющими кодами.
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 class EventChannel:
@@ -104,7 +106,19 @@ class LogTap(threading.Thread):
 
 
 class Progress:
-    """Монотонный прогресс с ограничением частоты событий."""
+    """Монотонный прогресс с оценкой остатка и ограничением частоты событий.
+
+    Оценка времени строится по приросту доли за скользящее окно: секунды
+    остатка = (1 − доля) / скорость. Начальные шаги подготовки (загрузка весов)
+    в оценку не входят — порог ``eta_floor`` задаёт задача, когда начинается
+    сам прогон. Поэтому короткий старт не даёт «оптимистичных» секунд.
+    """
+
+    # Окно оценки: длиннее сглаживает рывки, короче быстрее реагирует на смену
+    # темпа (например, на валидацию между эпохами).
+    ETA_WINDOW_S = 120.0
+    ETA_MIN_SPAN_S = 4.0
+    ETA_SAMPLE_LIMIT = 600
 
     def __init__(self, channel: EventChannel) -> None:
         self.channel = channel
@@ -112,6 +126,12 @@ class Progress:
         self.stage = "Starting"
         self.detail = ""
         self.indeterminate = True
+        self.eta_s: float | None = None
+        # Доля, с которой начинается сам прогон; шаги подготовки её не меняют.
+        self.eta_floor = 0.0
+        self._samples: collections.deque[tuple[float, float]] = collections.deque(
+            maxlen=self.ETA_SAMPLE_LIMIT
+        )
         self._last_emit = 0.0
 
     def update(
@@ -134,43 +154,142 @@ class Progress:
         if indeterminate is not None:
             self.indeterminate = indeterminate
         now = time.monotonic()
+        self._track(now)
         if not force and now - self._last_emit < 0.15:
             return
         self._last_emit = now
-        self.channel.emit(
-            "progress",
-            fraction=round(self.fraction, 4),
-            stage=self.stage,
-            detail=self.detail,
-            indeterminate=self.indeterminate,
-            elapsed_s=round(now - self.channel.started, 1),
+        payload = {
+            "fraction": round(self.fraction, 4),
+            "stage": self.stage,
+            "detail": self.detail,
+            "indeterminate": self.indeterminate,
+            "elapsed_s": round(now - self.channel.started, 1),
+        }
+        if self.eta_s is not None:
+            payload["eta_s"] = round(self.eta_s, 1)
+        self.channel.emit("progress", **payload)
+
+    def _track(self, now: float) -> None:
+        self._samples.append((now, self.fraction))
+        horizon = now - self.ETA_WINDOW_S
+        while len(self._samples) > 1 and self._samples[0][0] < horizon:
+            self._samples.popleft()
+        self.eta_s = self._estimate_eta()
+
+    def _estimate_eta(self) -> float | None:
+        samples = [sample for sample in self._samples if sample[1] >= self.eta_floor]
+        if len(samples) < 2:
+            return None
+        first_t, first_fraction = samples[0]
+        last_t, last_fraction = samples[-1]
+        span = last_t - first_t
+        gained = last_fraction - first_fraction
+        if span < self.ETA_MIN_SPAN_S or gained <= 1e-5:
+            return None
+        if not (0.02 <= last_fraction < 0.999):
+            return None
+        eta = (1.0 - last_fraction) / (gained / span)
+        if not (0.0 < eta < 7 * 24 * 3600):
+            return None
+        return eta
+
+
+class TrainingTracker:
+    """Комбинированный прогресс обучения: эпохи и проходы по датасету.
+
+    Провайдеры печатают в строке прогресса два счётчика: номер эпохи и номер
+    батча. Ultralytics держит их дробями «эпоха/всего» и «батч/всего», RF-DETR
+    пишет «Epoch N» в описании и «батч/всего» в полосе. Доля считается как
+    (завершённые эпохи + доля текущего прохода) / всего эпох, поэтому полоса
+    растёт равномерно внутри эпохи, а не прыгает на её границах.
+    """
+
+    EPOCH_IN_DESC = re.compile(r"epoch\s+(\d+)", re.IGNORECASE)
+
+    def __init__(self, progress: Progress, epochs: int, *, start: float = 0.10,
+                 span: float = 0.85) -> None:
+        if epochs <= 0:
+            raise ValueError("epochs must be positive")
+        self.progress = progress
+        self.epochs = epochs
+        self.start = start
+        self.span = span
+        self.epoch = 0
+
+    def handle(self, line: str) -> None:
+        # Валидация и проверка перед стартом идут со своими полосами; их
+        # счётчики не описывают проход по обучающей выборке. Признак — только
+        # описание полосы в начале строки: слово «val» в метриках рядом
+        # (например, val_loss в постфиксе) не делает строку валидацией.
+        if self._is_validation(line):
+            return
+        pairs = [(int(numerator), int(denominator))
+                 for numerator, denominator in FRACTION.findall(line)]
+        if not pairs:
+            return
+
+        epoch_index = None
+        match = self.EPOCH_IN_DESC.search(line)
+        if match:
+            # Lightning (RF-DETR) считает эпохи с нуля в описании полосы.
+            epoch = int(match.group(1)) + 1
+        else:
+            epoch_index = next(
+                (index for index, (numerator, denominator) in enumerate(pairs)
+                 if denominator == self.epochs and 1 <= numerator <= self.epochs),
+                None,
+            )
+            if epoch_index is None:
+                return
+            epoch = pairs[epoch_index][0]
+        if epoch < self.epoch:
+            return
+
+        batch = self._pick_batch(pairs, epoch_index)
+        if batch is None:
+            # Строка только со счётчиком эпох (таблица Ultralytics перед
+            # полосой). Не двигаем ни полосу, ни номер эпохи: настоящий номер
+            # есть в каждой строке полосы, а одиночная дробь может оказаться
+            # валидацией с тем же размером выборки.
+            return
+
+        numerator, denominator = batch
+        share = min(numerator / denominator, 1.0)
+        completed = (epoch - 1) + share
+        self.epoch = epoch
+        self.progress.update(
+            self.start + self.span * completed / self.epochs,
+            stage="Training",
+            detail=f"эпоха {epoch} из {self.epochs} · батч {numerator}/{denominator}",
+            indeterminate=False,
         )
 
+    @staticmethod
+    def _is_validation(line: str) -> bool:
+        clean = ANSI.sub("", line).strip().lower()
+        # Ultralytics подписывает валидацию не словом val, а шапкой таблицы
+        # («Class Images Instances …»), поэтому её начало тоже считается
+        # признаком чужой полосы.
+        return clean.startswith(("val", "valid", "sanity", "test", "class"))
 
-def epoch_parser(progress: Progress, epochs: int, *, start: float = 0.10, span: float = 0.85):
-    """Прогресс внутри обучения по строкам "N/epochs" из вывода провайдера."""
-    seen = 0
+    def _pick_batch(
+        self, pairs: list[tuple[int, int]], epoch_index: int | None
+    ) -> tuple[int, int] | None:
+        """Батчевый счётчик строки: дробь после номера эпохи или последняя."""
+        if epoch_index is None:
+            # В описании «Epoch N» номера эпохи дробью нет — батч последний.
+            return pairs[-1] if pairs else None
+        after = pairs[epoch_index + 1:]
+        if after:
+            return after[-1]
+        others = [pair for index, pair in enumerate(pairs) if index != epoch_index]
+        return others[-1] if others else None
 
-    def handle(line: str) -> None:
-        nonlocal seen
-        if epochs <= 0:
-            return
-        for numerator, denominator in FRACTION.findall(line):
-            numerator, denominator = int(numerator), int(denominator)
-            if denominator != epochs or not 1 <= numerator <= epochs:
-                continue
-            if numerator <= seen:
-                continue
-            seen = numerator
-            progress.update(
-                start + span * numerator / epochs,
-                stage="Training",
-                detail=f"эпоха {numerator} из {epochs}",
-                indeterminate=False,
-            )
-            return
 
-    return handle
+def training_parser(progress: Progress, epochs: int, *, start: float = 0.10, span: float = 0.85):
+    """Обработчик строк провайдера для комбинированного прогресса обучения."""
+    tracker = TrainingTracker(progress, epochs, start=start, span=span)
+    return tracker.handle
 
 
 def describe_failure(exc: BaseException, tap: LogTap | None) -> dict:

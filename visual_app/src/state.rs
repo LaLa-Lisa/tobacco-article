@@ -92,6 +92,55 @@ pub struct ModelInfo {
     pub train_blocker: Option<String>,
     #[serde(default)]
     pub predict_blocker: Option<String>,
+    /// Одна метрика последнего успешного обучения (mAP50-95, mAP или маска).
+    #[serde(default)]
+    pub metric: Option<ModelMetric>,
+    /// Последний замер FPS, сохранённый мостом на вкладке «Замер FPS».
+    #[serde(default)]
+    pub fps: Option<ModelFps>,
+}
+
+/// Метрика обучения из манифеста каталога запуска.
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct ModelMetric {
+    pub label: String,
+    pub value: f64,
+    #[serde(default)]
+    pub run: String,
+}
+
+impl ModelMetric {
+    /// Подпись для карточки модели: «mAP50-95 0.157».
+    pub fn label(&self) -> String {
+        format!("{} {:.3}", self.label, self.value)
+    }
+}
+
+/// Последний замер скорости для модели.
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct ModelFps {
+    pub fps: f64,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub weights_kind: String,
+    #[serde(default)]
+    pub measured_at: String,
+}
+
+impl ModelFps {
+    /// Подпись для карточки модели: «147.3 FPS · cuda:0».
+    pub fn label(&self) -> String {
+        if self.device.is_empty() {
+            format!("{:.1} FPS", self.fps)
+        } else {
+            format!("{:.1} FPS · {}", self.fps, self.device)
+        }
+    }
 }
 
 impl ModelInfo {
@@ -162,6 +211,52 @@ impl Discovery {
             .and_then(|value| value.clone())
             .unwrap_or_else(|| "—".into())
     }
+}
+
+/// Устройство вычислений, перечисленное мостом (`cpu`, `cuda:0`, ...).
+#[derive(Clone, Debug, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl DeviceInfo {
+    /// Подпись для выбора: идентификатор и, для CUDA, имя карты.
+    pub fn label(&self) -> String {
+        if self.kind == "cuda" && !self.name.is_empty() {
+            format!("{} · {}", self.id, self.name)
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+/// Список устройств и сведения об окружении вычислений.
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct DeviceCatalog {
+    #[serde(default)]
+    pub devices: Vec<DeviceInfo>,
+    #[serde(default)]
+    pub cuda: bool,
+    /// Причина, по которой CUDA не перечислена (например, нет torch).
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl DeviceCatalog {
+    pub fn has(&self, id: &str) -> bool {
+        self.devices.iter().any(|device| device.id == id)
+    }
+}
+
+/// Состояние обнаружения устройств.
+pub enum DeviceState {
+    Loading,
+    Ready(DeviceCatalog),
+    Failed(String),
 }
 
 /// Состояние обнаружения окружения.
@@ -257,20 +352,11 @@ impl Settings {
         self.fps_duration = VALUES[(index + 1) % VALUES.len()];
     }
 
-    pub fn cycle_train_device(&mut self) {
-        self.train_device = next_device(&self.train_device);
-    }
-
-    pub fn cycle_fps_device(&mut self) {
-        self.fps_device = next_device(&self.fps_device);
-    }
-}
-
-fn next_device(current: &str) -> String {
-    if current == "cpu" {
-        "cuda:0".into()
-    } else {
-        "cpu".into()
+    pub fn set_device(&mut self, action: Action, device: String) {
+        match action {
+            Action::Train => self.train_device = device,
+            Action::Fps => self.fps_device = device,
+        }
     }
 }
 
@@ -306,6 +392,8 @@ pub struct JobState {
     pub stage: String,
     pub detail: String,
     pub indeterminate: bool,
+    /// Оценка оставшегося времени от моста, если данных уже достаточно.
+    pub eta: Option<f32>,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub log: Vec<String>,
@@ -323,6 +411,7 @@ impl JobState {
             stage: String::new(),
             detail: String::new(),
             indeterminate: false,
+            eta: None,
             result: None,
             error: None,
             log: Vec::new(),
@@ -337,6 +426,7 @@ impl JobState {
         self.stage = "В очереди".into();
         self.detail.clear();
         self.indeterminate = true;
+        self.eta = None;
         self.result = None;
         self.error = None;
         self.log.clear();
@@ -361,6 +451,17 @@ impl JobState {
 
     pub fn percent_label(&self) -> String {
         format!("{:.0}%", self.fraction.clamp(0.0, 1.0) * 100.0)
+    }
+
+    /// Оценка остатка в формате длительности; пока данных мало, её нет.
+    pub fn eta_label(&self) -> Option<String> {
+        let eta = self.eta?;
+        if !eta.is_finite() || eta <= 1.0 || !self.phase.is_active() {
+            return None;
+        }
+        Some(format_duration(Duration::from_secs_f32(
+            eta.clamp(0.0, 7.0 * 24.0 * 3600.0),
+        )))
     }
 
     pub fn status_label(&self) -> String {
@@ -461,13 +562,36 @@ mod tests {
     }
 
     #[test]
-    fn devices_switch_between_cpu_and_cuda() {
+    fn device_choice_is_per_action() {
         let mut settings = Settings::default();
         assert_eq!(settings.train_device, "cpu");
-        settings.cycle_train_device();
+        assert_eq!(settings.fps_device, "cpu");
+        settings.set_device(Action::Train, "cuda:0".into());
         assert_eq!(settings.train_device, "cuda:0");
-        settings.cycle_train_device();
-        assert_eq!(settings.train_device, "cpu");
+        assert_eq!(settings.fps_device, "cpu", "замер не меняет обучение");
+    }
+
+    #[test]
+    fn device_catalog_parses_and_labels_entries() {
+        let raw = r#"{
+            "devices": [
+                {"id": "cpu", "name": "CPU", "kind": "cpu"},
+                {"id": "cuda:0", "name": "NVIDIA RTX", "kind": "cuda"}
+            ],
+            "cuda": true,
+            "error": null
+        }"#;
+        let catalog: DeviceCatalog = serde_json::from_str(raw).unwrap();
+        assert_eq!(catalog.devices.len(), 2);
+        assert!(catalog.cuda);
+        assert!(catalog.has("cuda:0"));
+        assert!(!catalog.has("cuda:1"));
+        assert_eq!(catalog.devices[0].label(), "cpu");
+        assert_eq!(catalog.devices[1].label(), "cuda:0 · NVIDIA RTX");
+
+        let bare: DeviceCatalog = serde_json::from_str("{}").unwrap();
+        assert!(bare.devices.is_empty());
+        assert!(!bare.has("cpu"));
     }
 
     #[test]
@@ -528,6 +652,55 @@ mod tests {
         assert_eq!(restored.epochs, 3);
         assert_eq!(restored.image_size, 640);
         assert_eq!(restored.batch, 1);
+    }
+
+    #[test]
+    fn model_card_labels_show_metric_and_fps() {
+        let raw = r#"{
+            "id": "yolov8s",
+            "task": "detect",
+            "trained": true,
+            "metric": {"label": "mAP50-95", "value": 0.15769, "run": "yolov8s-1"},
+            "fps": {"fps": 196.61, "device": "cuda:0", "mode": "direct"}
+        }"#;
+        let model: ModelInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            model.metric.as_ref().map(ModelMetric::label).as_deref(),
+            Some("mAP50-95 0.158")
+        );
+        assert_eq!(
+            model.fps.as_ref().map(ModelFps::label).as_deref(),
+            Some("196.6 FPS · cuda:0")
+        );
+
+        let bare: ModelInfo = serde_json::from_str(r#"{"id": "m", "task": "detect"}"#).unwrap();
+        assert!(bare.metric.is_none());
+        assert!(bare.fps.is_none());
+    }
+
+    #[test]
+    fn fps_without_device_is_still_labelled() {
+        let raw = r#"{"id": "m", "task": "detect", "fps": {"fps": 12.0}}"#;
+        let model: ModelInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            model.fps.as_ref().map(ModelFps::label).as_deref(),
+            Some("12.0 FPS")
+        );
+    }
+
+    #[test]
+    fn eta_label_needs_an_active_job_and_a_positive_estimate() {
+        let mut job = JobState::new(Action::Train, "yolov8s");
+        job.phase = Phase::Running;
+        job.eta = Some(75.0);
+        assert_eq!(job.eta_label().as_deref(), Some("1:15"));
+        job.eta = Some(0.4);
+        assert_eq!(job.eta_label(), None);
+        job.eta = Some(f32::INFINITY);
+        assert_eq!(job.eta_label(), None);
+        job.eta = Some(75.0);
+        job.phase = Phase::Done;
+        assert_eq!(job.eta_label(), None);
     }
 }
 

@@ -86,6 +86,8 @@ pub struct DatasetData {
     pub root: PathBuf,
     pub class_names: Vec<String>,
     pub splits: Vec<SplitData>,
+    /// Значения пикселей, которые встречаются в найденных масках (без фона).
+    pub mask_classes: Vec<u8>,
     pub warnings: Vec<String>,
 }
 
@@ -104,12 +106,56 @@ impl DatasetData {
     pub fn split_index(&self, name: &str) -> Option<usize> {
         self.splits.iter().position(|split| split.name == name)
     }
+
+    /// Подпись класса маски: имя из data.yaml, затем известные семантические
+    /// классы ревизии, затем номер.
+    pub fn mask_class_label(&self, class: u8) -> String {
+        if let Some(name) = (class as usize)
+            .checked_sub(1)
+            .and_then(|index| self.class_names.get(index))
+        {
+            return name.clone();
+        }
+        match class {
+            1 => "табак".to_string(),
+            2 => "сорняк".to_string(),
+            other => format!("класс {other}"),
+        }
+    }
+}
+
+/// Сколько классов масок можно включать и выключать по отдельности.
+pub const MASK_CLASS_LIMIT: usize = 64;
+
+/// Набор классов масок: бит на значение пикселя.
+///
+/// Используется как набор скрытых классов: неизвестное значение (например,
+/// класс из непросмотренной маски) остаётся видимым, а не пропадает молча.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct MaskClassSet(u64);
+
+impl MaskClassSet {
+    pub fn contains(self, class: usize) -> bool {
+        class < MASK_CLASS_LIMIT && (self.0 >> class) & 1 == 1
+    }
+
+    pub fn toggle(&mut self, class: usize) {
+        if class < MASK_CLASS_LIMIT {
+            self.0 ^= 1 << class;
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Default)]
 pub struct PreviewOptions {
     pub boxes: bool,
     pub masks: bool,
+    /// Классы масок, которые не нужно рисовать.
+    pub hidden_mask_classes: MaskClassSet,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -153,6 +199,8 @@ pub struct Browser {
     pub split: usize,
     pub show_boxes: bool,
     pub show_masks: bool,
+    /// Какие классы масок скрыты; по умолчанию видны все.
+    pub hidden_mask_classes: MaskClassSet,
     /// Готовые карточки для текущих переключателей.
     pub previews: HashMap<PreviewKey, PreviewSlot>,
     /// Какие строки галереи сейчас видны; обновляет сама галерея.
@@ -170,6 +218,7 @@ impl Default for Browser {
             split: 0,
             show_boxes: true,
             show_masks: true,
+            hidden_mask_classes: MaskClassSet::default(),
             previews: HashMap::new(),
             visible_shared: Arc::new(Mutex::new(0..GALLERY_COLUMNS)),
             gallery_scroll: UniformListScrollHandle::new(),
@@ -199,6 +248,7 @@ impl Browser {
             .or_else(|| data.split_index("train"))
             .unwrap_or(0);
         self.state = LoadState::Ready(data);
+        self.hidden_mask_classes = MaskClassSet::default();
         self.previews.clear();
         self.reset_visible();
         self.scroll_to_top();
@@ -224,7 +274,21 @@ impl Browser {
         PreviewOptions {
             boxes: self.show_boxes,
             masks: self.show_masks,
+            hidden_mask_classes: self.hidden_mask_classes,
         }
+    }
+
+    /// Виден ли класс маски: скрытые классы не рисуются.
+    pub fn mask_class_visible(&self, class: u8) -> bool {
+        !self.hidden_mask_classes.contains(class as usize)
+    }
+
+    pub fn toggle_mask_class(&mut self, class: u8) {
+        self.hidden_mask_classes.toggle(class as usize);
+    }
+
+    pub fn show_all_mask_classes(&mut self) {
+        self.hidden_mask_classes = MaskClassSet::default();
     }
 
     pub fn visible_rows(&self) -> Range<usize> {
@@ -394,12 +458,55 @@ pub fn load(source: &Path) -> Result<DatasetData, String> {
         ));
     }
     append_all_split(&mut splits);
+    let mask_classes = scan_mask_classes(&splits);
     Ok(DatasetData {
         root,
         class_names: yaml.class_names(),
         splits,
+        mask_classes,
         warnings,
     })
+}
+
+/// Сколько масок читать при поиске классов: полный проход по тысячам файлов
+/// заметно задерживает открытие страницы, а классы в разметке одного датасета
+/// совпадают почти всегда.
+const MASK_CLASS_SCAN_LIMIT: usize = 128;
+
+/// Значения масок, встречающиеся в выборках; 255 считается бинарным объектом.
+fn scan_mask_classes(splits: &[SplitData]) -> Vec<u8> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for split in splits {
+        for image in split.images.iter() {
+            if let Some(mask) = image.mask.as_ref() {
+                if seen.insert(mask.clone()) {
+                    paths.push(mask.clone());
+                }
+            }
+        }
+    }
+    paths.sort();
+    let stride = if paths.len() > MASK_CLASS_SCAN_LIMIT {
+        paths.len().div_ceil(MASK_CLASS_SCAN_LIMIT)
+    } else {
+        1
+    };
+    let mut classes = std::collections::BTreeSet::new();
+    for path in paths.iter().step_by(stride) {
+        let Ok(mask) = image::open(path) else {
+            continue;
+        };
+        if let DynamicImage::ImageLuma8(buffer) = mask {
+            for pixel in buffer.pixels() {
+                let class = mask_class_from_value(pixel[0]);
+                if class > 0 && class < MASK_CLASS_LIMIT {
+                    classes.insert(class as u8);
+                }
+            }
+        }
+    }
+    classes.into_iter().collect()
 }
 
 /// Добавляет объединённую выборку, чтобы можно было прокрутить весь датасет.
@@ -1059,10 +1166,10 @@ pub fn render_preview(
     if options.masks {
         match item.mask.as_deref() {
             Some(path) => match image::open(path) {
-                Ok(mask) => draw_mask(&mut canvas, &mask),
-                Err(_) => draw_polygons(&mut canvas, &rows),
+                Ok(mask) => draw_mask(&mut canvas, &mask, options.hidden_mask_classes),
+                Err(_) => draw_polygons(&mut canvas, &rows, options.hidden_mask_classes),
             },
-            None => draw_polygons(&mut canvas, &rows),
+            None => draw_polygons(&mut canvas, &rows, options.hidden_mask_classes),
         }
     }
     if options.boxes {
@@ -1080,7 +1187,7 @@ pub fn render_preview(
     })
 }
 
-fn draw_mask(canvas: &mut RgbaImage, mask: &DynamicImage) {
+fn draw_mask(canvas: &mut RgbaImage, mask: &DynamicImage, hidden: MaskClassSet) {
     let resized = if mask.dimensions() != canvas.dimensions() {
         mask.resize_exact(canvas.width(), canvas.height(), FilterType::Nearest)
     } else {
@@ -1094,11 +1201,16 @@ fn draw_mask(canvas: &mut RgbaImage, mask: &DynamicImage) {
                     continue;
                 }
                 // Бинарные маски используют 255 как признак объекта.
-                let class = if value == 255 { 1 } else { value as usize };
+                let class = mask_class_from_value(value);
+                if hidden.contains(class) {
+                    continue;
+                }
                 blend_pixel(canvas, x as i64, y as i64, mask_color(class), MASK_ALPHA);
             }
         }
         other => {
+            // Цветные маски не кодируют класс значением пикселя, поэтому
+            // пофайловое скрытие классов к ним неприменимо.
             let rgba = other.to_rgba8();
             for (x, y, pixel) in rgba.enumerate_pixels() {
                 if pixel[3] == 0 {
@@ -1115,10 +1227,18 @@ fn draw_mask(canvas: &mut RgbaImage, mask: &DynamicImage) {
     }
 }
 
-fn draw_polygons(canvas: &mut RgbaImage, rows: &[LabelRow]) {
+fn mask_class_from_value(value: u8) -> usize {
+    if value == 255 { 1 } else { value as usize }
+}
+
+fn draw_polygons(canvas: &mut RgbaImage, rows: &[LabelRow], hidden: MaskClassSet) {
     let (width, height) = (canvas.width() as f32, canvas.height() as f32);
     for row in rows {
         if row.values.len() < 6 || row.values.len() % 2 != 0 {
+            continue;
+        }
+        let class = row.class + 1;
+        if hidden.contains(class) {
             continue;
         }
         let points: Vec<(f32, f32)> = row
@@ -1126,7 +1246,7 @@ fn draw_polygons(canvas: &mut RgbaImage, rows: &[LabelRow]) {
             .chunks_exact(2)
             .map(|pair| (pair[0] * width, pair[1] * height))
             .collect();
-        fill_polygon(canvas, &points, mask_color(row.class + 1), MASK_ALPHA);
+        fill_polygon(canvas, &points, mask_color(class), MASK_ALPHA);
     }
 }
 
@@ -1181,7 +1301,7 @@ fn bounding_box(row: &LabelRow, width: f32, height: f32) -> Option<(f32, f32, f3
     None
 }
 
-fn mask_color(class: usize) -> [u8; 3] {
+pub fn mask_color(class: usize) -> [u8; 3] {
     match class {
         1 => TOBACCO_RGB,
         2 => WEED_RGB,
@@ -1534,6 +1654,7 @@ names:
             PreviewOptions {
                 boxes: true,
                 masks: false,
+                ..PreviewOptions::default()
             },
         )
         .expect("боксы");
@@ -1550,6 +1671,7 @@ names:
             PreviewOptions {
                 boxes: false,
                 masks: true,
+                ..PreviewOptions::default()
             },
         )
         .expect("маски");
@@ -1557,5 +1679,136 @@ names:
         assert_eq!(bytes[3], 255);
         assert!(bytes[1] > 100, "зелёный канал маски: {bytes:?}");
         assert!(bytes[0] < 60 && bytes[2] < 60, "зелёный оттенок: {bytes:?}");
+    }
+
+    #[test]
+    fn mask_classes_can_be_hidden_separately() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("images")).unwrap();
+        fs::create_dir_all(dir.path().join("semantic_masks")).unwrap();
+        let image_path = dir.path().join("images").join("frame.png");
+        write_image(&image_path, 10, 10, [0, 0, 0, 255]);
+        let mask_path = dir.path().join("semantic_masks").join("frame.png");
+        write_mask(&mask_path, 10, 10, &[2; 100]);
+        let item = DatasetImage {
+            image: image_path,
+            label: None,
+            mask: Some(mask_path),
+            boxes: 0,
+            polygons: 0,
+        };
+
+        let mut hidden = MaskClassSet::default();
+        hidden.toggle(2);
+        let masked = render_preview(
+            &item,
+            PreviewOptions {
+                boxes: false,
+                masks: true,
+                hidden_mask_classes: hidden,
+            },
+        )
+        .expect("маска скрыта");
+        let bytes = masked.image.as_bytes(0).expect("пиксели");
+        assert_eq!(
+            &bytes[0..4],
+            &[0, 0, 0, 255],
+            "скрытый класс не должен менять фон"
+        );
+
+        hidden.toggle(2);
+        assert!(hidden.is_empty());
+        let visible = render_preview(
+            &item,
+            PreviewOptions {
+                boxes: false,
+                masks: true,
+                hidden_mask_classes: hidden,
+            },
+        )
+        .expect("маска видна");
+        let bytes = visible.image.as_bytes(0).expect("пиксели");
+        assert!(bytes[1] > 100, "зелёный канал маски: {bytes:?}");
+    }
+
+    #[test]
+    fn mask_scan_finds_classes_and_maps_binary_masks() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("images")).unwrap();
+        fs::create_dir_all(dir.path().join("labels")).unwrap();
+        fs::create_dir_all(dir.path().join("semantic_masks")).unwrap();
+        write_image(
+            &dir.path().join("images").join("first.png"),
+            4,
+            4,
+            [1, 2, 3, 255],
+        );
+        write_image(
+            &dir.path().join("images").join("second.png"),
+            4,
+            4,
+            [4, 5, 6, 255],
+        );
+        write_mask(
+            &dir.path().join("semantic_masks").join("first.png"),
+            4,
+            4,
+            &[1; 16],
+        );
+        write_mask(
+            &dir.path().join("semantic_masks").join("second.png"),
+            4,
+            4,
+            &[255; 16],
+        );
+        fs::write(dir.path().join("train.txt"), "./images/first.png\n./images/second.png\n")
+            .unwrap();
+
+        let dataset = load(dir.path()).expect("каталог датасета");
+        assert_eq!(
+            dataset.mask_classes,
+            vec![1],
+            "255 — бинарный объект первого класса"
+        );
+
+        write_mask(
+            &dir.path().join("semantic_masks").join("second.png"),
+            4,
+            4,
+            &[2; 16],
+        );
+        let dataset = load(dir.path()).expect("каталог датасета");
+        assert_eq!(dataset.mask_classes, vec![1, 2]);
+        assert_eq!(dataset.mask_class_label(1), "табак");
+        assert_eq!(dataset.mask_class_label(2), "сорняк");
+    }
+
+    #[test]
+    fn mask_class_labels_prefer_yaml_names() {
+        let dir = TempDir::new();
+        fs::create_dir_all(dir.path().join("images")).unwrap();
+        fs::create_dir_all(dir.path().join("semantic_masks")).unwrap();
+        write_image(&dir.path().join("images").join("a.png"), 2, 2, [0; 4]);
+        write_mask(
+            &dir.path().join("semantic_masks").join("a.png"),
+            2,
+            2,
+            &[3; 4],
+        );
+        fs::write(dir.path().join("train.txt"), "./images/a.png\n").unwrap();
+        fs::write(
+            dir.path().join("data.yaml"),
+            format!(
+                "path: {}\ntrain: train.txt\nnames: [tobacco, weed, tomato]\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let dataset = load(&dir.path().join("data.yaml")).expect("датасет");
+        assert_eq!(dataset.mask_class_label(1), "tobacco");
+        assert_eq!(dataset.mask_class_label(2), "weed");
+        assert_eq!(dataset.mask_class_label(3), "tomato");
+        assert_eq!(dataset.mask_class_label(4), "класс 4");
     }
 }

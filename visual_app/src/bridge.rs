@@ -12,7 +12,7 @@ use std::thread;
 use serde_json::Value;
 
 use crate::dataset::{DatasetData, PreviewImage, PreviewKey};
-use crate::state::{Action, Discovery, ModelInfo, Settings, file_exists};
+use crate::state::{Action, DeviceCatalog, Discovery, ModelInfo, Settings, file_exists};
 
 #[derive(Debug)]
 pub enum BridgeEvent {
@@ -22,6 +22,8 @@ pub enum BridgeEvent {
         stage: String,
         detail: String,
         indeterminate: bool,
+        /// Оценка остатка в секундах; появляется, когда мост накопил данные.
+        eta_s: Option<f32>,
     },
     Result(Value),
     Error(String),
@@ -32,6 +34,9 @@ pub enum BridgeEvent {
 #[derive(Debug)]
 pub enum AppEvent {
     Discovery(Result<Discovery, String>),
+    /// Список устройств вычислений: отдельная команда моста, потому что для
+    /// перечисления CUDA нужен torch, а обнаружение реестра его не импортирует.
+    Devices(Result<DeviceCatalog, String>),
     /// Повторное чтение реестра без экрана загрузки: отмечает веса, появившиеся
     /// после обучения или скачивания.
     DiscoveryRefreshed(Result<Discovery, String>),
@@ -163,6 +168,11 @@ pub fn parse_event(line: &str) -> Option<BridgeEvent> {
                 .get("indeterminate")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            eta_s: value
+                .get("eta_s")
+                .and_then(Value::as_f64)
+                .map(|seconds| seconds as f32)
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
         }),
         "result" => Some(BridgeEvent::Result(
             value.get("result").cloned().unwrap_or(Value::Null),
@@ -322,6 +332,42 @@ fn run_discovery(python: &Path) -> Result<Discovery, String> {
         .map_err(|error| format!("Не удалось разобрать описание реестра: {error}"))
 }
 
+/// Перечисление устройств в фоне: импорт torch может занимать секунды.
+pub fn spawn_devices(python: &Path, sender: mpsc::Sender<AppEvent>) {
+    let python = python.to_path_buf();
+    thread::spawn(move || {
+        let result = run_devices(&python);
+        let _ = sender.send(AppEvent::Devices(result));
+    });
+}
+
+fn run_devices(python: &Path) -> Result<DeviceCatalog, String> {
+    let output = command(python)
+        .arg("-u")
+        .arg(bridge_script())
+        .arg("devices")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("Не удалось запустить Python «{}»: {error}", python.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.lines().rev().take(8).collect::<Vec<_>>().join("\n");
+        return Err(format!(
+            "Не удалось получить список устройств (код {:?}).\n{}",
+            output.status.code(),
+            tail.trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_device_catalog(&raw)
+}
+
+pub fn parse_device_catalog(raw: &str) -> Result<DeviceCatalog, String> {
+    serde_json::from_str::<DeviceCatalog>(raw)
+        .map_err(|error| format!("Не удалось разобрать список устройств: {error}"))
+}
+
 /// Предупреждения о готовности окружения для выбранной страницы.
 pub fn environment_warnings(discovery: &Discovery, settings: &Settings) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -365,18 +411,20 @@ mod tests {
 
     #[test]
     fn progress_event_is_parsed() {
-        let line = r#"{"event": "progress", "fraction": 0.42, "stage": "Training", "detail": "эпоха 2 из 5", "indeterminate": false, "elapsed_s": 12.5}"#;
+        let line = r#"{"event": "progress", "fraction": 0.42, "stage": "Training", "detail": "эпоха 2 из 5", "indeterminate": false, "elapsed_s": 12.5, "eta_s": 44.5}"#;
         match parse_event(line) {
             Some(BridgeEvent::Progress {
                 fraction,
                 stage,
                 detail,
                 indeterminate,
+                eta_s,
             }) => {
                 assert!((fraction - 0.42).abs() < 1e-6);
                 assert_eq!(stage, "Training");
                 assert_eq!(detail, "эпоха 2 из 5");
                 assert!(!indeterminate);
+                assert!((eta_s.unwrap() - 44.5).abs() < 1e-6);
             }
             other => panic!("неожиданное событие: {other:?}"),
         }
@@ -389,13 +437,26 @@ mod tests {
                 fraction,
                 stage,
                 indeterminate,
+                eta_s,
                 ..
             }) => {
                 assert_eq!(fraction, 0.0);
                 assert!(stage.is_empty());
                 assert!(!indeterminate);
+                assert!(eta_s.is_none());
             }
             other => panic!("неожиданное событие: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn implausible_eta_is_dropped() {
+        for raw in ["0", "-5", "null", "\"42\""] {
+            let line = format!(r#"{{"event": "progress", "eta_s": {raw}}}"#);
+            match parse_event(&line) {
+                Some(BridgeEvent::Progress { eta_s, .. }) => assert!(eta_s.is_none(), "{raw}"),
+                other => panic!("неожиданное событие: {other:?}"),
+            }
         }
     }
 
@@ -456,6 +517,21 @@ mod tests {
         assert_eq!(request["config"]["warmup_frames"], json!(20));
         assert_eq!(request["config"]["images"], json!("val.txt"));
         assert_eq!(request["config"]["device"], json!("cpu"));
+    }
+
+    #[test]
+    fn device_catalog_is_parsed_from_bridge_output() {
+        let catalog = parse_device_catalog(
+            r#"{"devices": [{"id": "cpu", "name": "CPU", "kind": "cpu"}],
+                "cuda": false, "error": "torch not installed"}"#,
+        )
+        .expect("каталог устройств");
+        assert_eq!(catalog.devices.len(), 1);
+        assert_eq!(catalog.devices[0].id, "cpu");
+        assert!(!catalog.cuda);
+        assert_eq!(catalog.error.as_deref(), Some("torch not installed"));
+
+        assert!(parse_device_catalog("not json").is_err());
     }
 
     #[test]

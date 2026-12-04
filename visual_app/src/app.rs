@@ -17,7 +17,8 @@ use crate::dataset::{
 };
 use crate::pages::{dataset_page, fps_page, models_page, training_page};
 use crate::state::{
-    Action, Discovery, DiscoveryState, JobState, ModelInfo, Page, Phase, Settings,
+    Action, DeviceCatalog, DeviceState, Discovery, DiscoveryState, JobState, ModelInfo, Page,
+    Phase, Settings,
 };
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
@@ -32,6 +33,8 @@ pub struct VisualApp {
     pub page: Page,
     pub models: Vec<ModelInfo>,
     pub discovery: DiscoveryState,
+    /// Доступные устройства обучения и замера; перечисляются отдельной командой.
+    pub devices: DeviceState,
     pub selected: BTreeSet<String>,
     pub settings: Settings,
     pub settings_path: std::path::PathBuf,
@@ -61,6 +64,7 @@ impl VisualApp {
             page: Page::Models,
             models: Vec::new(),
             discovery: DiscoveryState::Loading,
+            devices: DeviceState::Loading,
             selected: BTreeSet::new(),
             settings,
             settings_path,
@@ -77,6 +81,7 @@ impl VisualApp {
             sender,
         };
         bridge::spawn_discovery(&app.python, app.sender.clone());
+        bridge::spawn_devices(&app.python, app.sender.clone());
         app.start_poller(cx);
         app
     }
@@ -133,6 +138,7 @@ impl VisualApp {
                 }
                 true
             }
+            AppEvent::Devices(result) => self.apply_devices(result, cx),
             AppEvent::Job { key, event } => self.handle_job_event(&key, event, cx),
             AppEvent::Dataset { token, result } => self.handle_dataset(token, result, cx),
             AppEvent::GalleryPreview {
@@ -171,6 +177,38 @@ impl VisualApp {
         }
     }
 
+    /// Применяет список устройств. Сохранённое устройство, которого больше нет
+    /// (например, отключили GPU), заменяется первым доступным — обычно `cpu`.
+    fn apply_devices(
+        &mut self,
+        result: Result<DeviceCatalog, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match result {
+            Ok(catalog) => {
+                let mut changed = false;
+                if let Some(first) = catalog.devices.first() {
+                    for device in [
+                        &mut self.settings.train_device,
+                        &mut self.settings.fps_device,
+                    ] {
+                        if !catalog.has(device) {
+                            *device = first.id.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.save_settings();
+                }
+                self.devices = DeviceState::Ready(catalog);
+            }
+            Err(message) => self.devices = DeviceState::Failed(message),
+        }
+        cx.notify();
+        true
+    }
+
     fn handle_job_event(
         &mut self,
         key: &str,
@@ -187,6 +225,7 @@ impl VisualApp {
                     stage,
                     detail,
                     indeterminate,
+                    eta_s,
                 } => {
                     if job.phase == Phase::Queued {
                         job.phase = Phase::Running;
@@ -196,11 +235,13 @@ impl VisualApp {
                     job.stage = stage;
                     job.detail = detail;
                     job.indeterminate = indeterminate;
+                    job.eta = eta_s;
                 }
                 BridgeEvent::Result(result) => {
                     job.phase = Phase::Done;
                     job.fraction = 1.0;
                     job.indeterminate = false;
+                    job.eta = None;
                     job.stage = "Готово".into();
                     job.result = Some(result);
                     job.finished = Some(Instant::now());
@@ -208,6 +249,7 @@ impl VisualApp {
                 BridgeEvent::Error(message) => {
                     job.phase = Phase::Failed;
                     job.indeterminate = false;
+                    job.eta = None;
                     job.error = Some(message);
                     job.finished = Some(Instant::now());
                 }
@@ -221,6 +263,7 @@ impl VisualApp {
                     // Процесс завершён — состояние весов на диске окончательное,
                     // независимо от того, чем закончилась задача.
                     weights_changed = true;
+                    job.eta = None;
                     if self.running.as_ref().map(|running| running.key.as_str()) == Some(key) {
                         self.running = None;
                     }
@@ -454,14 +497,27 @@ impl VisualApp {
 
     pub fn toggle_dataset_boxes(&mut self, cx: &mut Context<Self>) {
         self.browser.show_boxes = !self.browser.show_boxes;
-        self.drop_gallery_previews(cx);
-        self.preview_epoch = self.preview_epoch.wrapping_add(1);
-        self.sync_gallery_previews(cx);
-        cx.notify();
+        self.refresh_gallery_previews(cx);
     }
 
     pub fn toggle_dataset_masks(&mut self, cx: &mut Context<Self>) {
         self.browser.show_masks = !self.browser.show_masks;
+        self.refresh_gallery_previews(cx);
+    }
+
+    /// Скрывает или показывает один класс маски, не трогая остальные.
+    pub fn toggle_mask_class(&mut self, class: u8, cx: &mut Context<Self>) {
+        self.browser.toggle_mask_class(class);
+        self.refresh_gallery_previews(cx);
+    }
+
+    pub fn show_all_mask_classes(&mut self, cx: &mut Context<Self>) {
+        self.browser.show_all_mask_classes();
+        self.refresh_gallery_previews(cx);
+    }
+
+    /// Перерисовывает карточки после смены слоёв: старые ключи недействительны.
+    fn refresh_gallery_previews(&mut self, cx: &mut Context<Self>) {
         self.drop_gallery_previews(cx);
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.sync_gallery_previews(cx);
@@ -545,12 +601,17 @@ impl VisualApp {
         cx.notify();
     }
 
-    pub fn cycle_device(&mut self, action: Action, cx: &mut Context<Self>) {
-        match action {
-            Action::Train => self.settings.cycle_train_device(),
-            Action::Fps => self.settings.cycle_fps_device(),
-        }
+    /// Выбирает устройство из перечисленных мостом; действует на следующую задачу.
+    pub fn select_device(&mut self, action: Action, device: String, cx: &mut Context<Self>) {
+        self.settings.set_device(action, device);
         self.save_settings();
+        cx.notify();
+    }
+
+    /// Повторно перечисляет устройства, не перезапуская приложение.
+    pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        self.devices = DeviceState::Loading;
+        bridge::spawn_devices(&self.python, self.sender.clone());
         cx.notify();
     }
 
@@ -603,6 +664,7 @@ impl VisualApp {
         self.discovery = DiscoveryState::Loading;
         self.refresh_pending = false;
         bridge::spawn_discovery(&self.python, self.sender.clone());
+        self.refresh_devices(cx);
         cx.notify();
     }
 
@@ -889,9 +951,9 @@ impl VisualApp {
             )
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> Div {
+    fn content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let page = match self.page {
-            Page::Models => models_page(self, cx),
+            Page::Models => models_page(self, f32::from(window.viewport_size().width), cx),
             Page::Dataset => dataset_page(self, cx),
             Page::Training => training_page(self, cx),
             Page::Fps => fps_page(self, cx),
@@ -920,7 +982,7 @@ impl VisualApp {
 }
 
 impl Render for VisualApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -928,7 +990,7 @@ impl Render for VisualApp {
             .bg(theme::bg())
             .text_color(theme::text())
             .child(self.header(cx))
-            .child(self.content(cx))
+            .child(self.content(window, cx))
     }
 }
 

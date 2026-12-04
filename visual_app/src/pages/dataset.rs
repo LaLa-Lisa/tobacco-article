@@ -11,7 +11,7 @@ use gpui::{
 use crate::app::VisualApp;
 use crate::dataset::{
     DatasetData, DatasetImage, GALLERY_COLUMNS, GALLERY_ROW_HEIGHT, LoadState, PreviewKey,
-    PreviewOptions, PreviewSlot, SplitData, TOBACCO_RGB, WEED_RGB, scroll_metrics,
+    PreviewOptions, PreviewSlot, SplitData, mask_color, scroll_metrics,
 };
 use crate::pages::warnings;
 use crate::state::short_path;
@@ -186,16 +186,11 @@ fn split_chip(
 }
 
 fn toggles(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
-    let mask_legend = app.browser.show_masks
-        && app
-            .browser
-            .split()
-            .map(|split| split.images.iter().any(|image| image.mask.is_some()))
-            .unwrap_or(false);
-    div()
+    let mut block = div()
         .flex()
         .items_center()
         .gap_2()
+        .flex_wrap()
         .child(toggle(
             "Боксы",
             app.browser.show_boxes,
@@ -207,14 +202,75 @@ fn toggles(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             app.browser.show_masks,
             "toggle-dataset-masks",
             cx.listener(|this, _, _, cx| this.toggle_dataset_masks(cx)),
-        ))
-        .when(mask_legend, |element| {
-            element
-                .child(widgets::dot(gpui::rgb(rgb(TOBACCO_RGB))))
-                .child(widgets::faint("1"))
-                .child(widgets::dot(gpui::rgb(rgb(WEED_RGB))))
-                .child(widgets::faint("2"))
+        ));
+
+    let Some(data) = app.browser.data() else {
+        return block;
+    };
+    if !app.browser.show_masks || data.mask_classes.is_empty() {
+        return block;
+    }
+
+    block = block
+        .child(div().w(px(1.)).h(px(16.)).bg(theme::border()))
+        .child(widgets::faint("классы масок"));
+    for class in data.mask_classes.iter().copied() {
+        block = block.child(mask_class_chip(app, data, class, cx));
+    }
+    if !app.browser.hidden_mask_classes.is_empty() {
+        block = block.child(
+            widgets::button("Показать все", ButtonKind::Ghost, true)
+                .id("show-all-mask-classes")
+                .on_click(cx.listener(|this, _, _, cx| this.show_all_mask_classes(cx))),
+        );
+    }
+    block
+}
+
+/// Переключатель одного класса маски: скрывает только его, остальные остаются.
+fn mask_class_chip(
+    app: &VisualApp,
+    data: &DatasetData,
+    class: u8,
+    cx: &mut Context<VisualApp>,
+) -> Stateful<Div> {
+    let visible = app.browser.mask_class_visible(class);
+    let label = data.mask_class_label(class);
+    let text = if label == format!("класс {class}") {
+        label
+    } else {
+        format!("{label} · {class}")
+    };
+    div()
+        .id(SharedString::from(format!("mask-class-{class}")))
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(px(28.))
+        .px_2()
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer()
+        .bg(if visible {
+            theme::selected()
+        } else {
+            theme::panel_soft()
         })
+        .border_color(if visible {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .hover(|style| style.bg(theme::panel_hi()))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_mask_class(class, cx)))
+        .child(widgets::checkbox(visible))
+        .child(widgets::dot(gpui::rgb(rgb(mask_color(class as usize)))))
+        .child(
+            div()
+                .text_xs()
+                .text_color(if visible { theme::text() } else { theme::faint() })
+                .child(text),
+        )
 }
 
 fn rgb(value: [u8; 3]) -> u32 {
