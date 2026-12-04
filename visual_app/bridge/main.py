@@ -462,6 +462,12 @@ def devices() -> dict:
                     name = "CUDA"
                 entries.append({"id": f"cuda:{index}", "name": str(name), "kind": "cuda"})
             cuda = any(entry["kind"] == "cuda" for entry in entries)
+        # Apple MPS: torch.device("mps") принимают обучение и инференс. В список
+        # он попадает после CUDA и CPU, а порядок по мощности задаёт интерфейс.
+        backends = getattr(torch, "backends", None)
+        mps = getattr(backends, "mps", None)
+        if mps is not None and getattr(mps, "is_available", lambda: False)():
+            entries.append({"id": "mps", "name": "Apple MPS", "kind": "mps"})
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     return {"devices": entries, "cuda": cuda, "error": error}

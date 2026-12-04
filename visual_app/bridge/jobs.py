@@ -48,6 +48,39 @@ def _number(value, digits: int = 4):
     return round(number, digits)
 
 
+class MpsMetrics:
+    """Замена DeviceMetrics для Apple MPS: CUDA-счётчиков там нет.
+
+    Интерфейс совпадает с тем, что ожидает `measure_run`: поля `torch` и
+    `device`, методы `synchronize`, `reset` и `memory`.
+    """
+
+    def __init__(self) -> None:
+        import torch
+
+        self.torch = torch
+        self.device = "mps"
+        self.cuda = False
+
+    def synchronize(self) -> None:
+        self.torch.mps.synchronize()
+
+    def reset(self) -> None:
+        self.synchronize()
+
+    def memory(self, peak: bool = False) -> dict:
+        return {"cuda_allocated_bytes": None, "cuda_reserved_bytes": None}
+
+
+def _device_metrics(device: str):
+    """Синхронизация выбранного устройства для замера FPS."""
+    if str(device).strip().lower() == "mps":
+        return MpsMetrics()
+    from scripts.benchmark.core import DeviceMetrics
+
+    return DeviceMetrics(device)
+
+
 def _metrics(values) -> dict:
     if not isinstance(values, dict):
         return {}
@@ -248,7 +281,7 @@ def _resolve_weights(spec, progress: Progress):
 
 
 def measure_fps(payload: dict, progress: Progress, tap) -> dict:
-    from scripts.benchmark.core import BenchmarkConfig, DeviceMetrics, measure_run
+    from scripts.benchmark.core import BenchmarkConfig, measure_run
     from scripts.workflows import load_model
 
     config = payload.get("config") or {}
@@ -269,7 +302,7 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
     artifacts, weights_kind = _resolve_weights(spec, progress)
 
     progress.update(0.08, stage="Loading", detail=f"устройство {device}", indeterminate=True, force=True)
-    metrics = DeviceMetrics(device)
+    metrics = _device_metrics(device)
     predictor = load_model(spec.id, artifacts, device=metrics.device)
 
     progress.update(0.12, stage="Warmup", detail=f"{warmup} кадров прогрева", indeterminate=True, force=True)

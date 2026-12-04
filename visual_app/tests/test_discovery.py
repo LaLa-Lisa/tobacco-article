@@ -429,5 +429,67 @@ class PredictDispatchTests(unittest.TestCase):
             )
 
 
+class DeviceListingTests(unittest.TestCase):
+    """Мост перечисляет CPU, CUDA и Apple MPS, чтобы интерфейс выбрал лучшее."""
+
+    def test_cuda_and_mps_are_listed(self) -> None:
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                device_count=lambda: 2,
+                get_device_name=lambda index: f"GPU {index}",
+            ),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        )
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            catalog = main.devices()
+        self.assertEqual(
+            [entry["id"] for entry in catalog["devices"]],
+            ["cpu", "cuda:0", "cuda:1", "mps"],
+        )
+        self.assertTrue(catalog["cuda"])
+        self.assertIsNone(catalog["error"])
+
+    def test_cpu_is_the_only_device_without_accelerators(self) -> None:
+        torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        )
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            catalog = main.devices()
+        self.assertEqual([entry["id"] for entry in catalog["devices"]], ["cpu"])
+        self.assertFalse(catalog["cuda"])
+        self.assertIsNone(catalog["error"])
+
+    def test_old_torch_without_mps_backend_is_supported(self) -> None:
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            catalog = main.devices()
+        self.assertEqual([entry["id"] for entry in catalog["devices"]], ["cpu"])
+
+    def test_missing_torch_keeps_cpu_and_reports_the_reason(self) -> None:
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            catalog = main.devices()
+        self.assertEqual([entry["id"] for entry in catalog["devices"]], ["cpu"])
+        self.assertFalse(catalog["cuda"])
+        self.assertIn("torch", catalog["error"] or "")
+
+
+class MpsMetricsTests(unittest.TestCase):
+    def test_mps_metrics_synchronize_through_the_mps_backend(self) -> None:
+        calls = []
+        torch = SimpleNamespace(mps=SimpleNamespace(synchronize=lambda: calls.append("sync")))
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            metrics = jobs._device_metrics("mps")
+        self.assertEqual(metrics.device, "mps")
+        self.assertFalse(metrics.cuda)
+        metrics.synchronize()
+        self.assertEqual(calls, ["sync"])
+        self.assertEqual(
+            metrics.memory(peak=True),
+            {"cuda_allocated_bytes": None, "cuda_reserved_bytes": None},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 //! Состояние приложения: модели из реестра, настройки прогонов и задачи.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -67,6 +67,33 @@ impl Action {
             Action::Train => "Обучить заново",
             Action::Fps => "Повторить замер",
             Action::Predict => "Повторить инференс",
+        }
+    }
+
+    /// Название задачи для состояния очереди: «идёт замер FPS · yolo26n».
+    pub fn title(self) -> &'static str {
+        match self {
+            Action::Train => "обучение",
+            Action::Fps => "замер FPS",
+            Action::Predict => "инференс",
+        }
+    }
+
+    /// Кнопка пакетного запуска: все выбранные модели, по одной.
+    pub fn batch_label(self) -> &'static str {
+        match self {
+            Action::Train => "Обучить все",
+            Action::Fps => "Замерить все",
+            Action::Predict => "Проверить все",
+        }
+    }
+
+    /// Кнопка пакетного запуска: только модели без результата.
+    pub fn pending_label(self) -> &'static str {
+        match self {
+            Action::Train => "Обучить необученные",
+            Action::Fps => "Замерить не измеренные",
+            Action::Predict => "Проверить необработанные",
         }
     }
 }
@@ -456,6 +483,33 @@ impl DeviceInfo {
             self.id.clone()
         }
     }
+
+    /// Порядок мощности: CUDA быстрее Apple MPS, MPS быстрее CPU.
+    pub fn rank(&self) -> u8 {
+        let rank = device_rank(&self.kind);
+        if rank > 0 {
+            return rank;
+        }
+        // Мост может не прислать `kind`; тогда ориентируемся на идентификатор.
+        let id = self.id.to_ascii_lowercase();
+        if id.starts_with("cuda") {
+            40
+        } else if id.starts_with("mps") || id.starts_with("metal") {
+            30
+        } else {
+            0
+        }
+    }
+}
+
+/// Сила ускорителя: CPU < Apple MPS < CUDA. Неизвестный ускоритель выше CPU.
+fn device_rank(kind: &str) -> u8 {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "cuda" => 40,
+        "mps" | "metal" => 30,
+        "" | "cpu" => 0,
+        _ => 10,
+    }
 }
 
 /// Список устройств и сведения об окружении вычислений.
@@ -473,6 +527,19 @@ pub struct DeviceCatalog {
 impl DeviceCatalog {
     pub fn has(&self, id: &str) -> bool {
         self.devices.iter().any(|device| device.id == id)
+    }
+
+    /// Самое производительное устройство из доступных. При равной мощности
+    /// остаётся первое в списке моста (`cuda:0` раньше `cuda:1`).
+    pub fn best(&self) -> Option<&DeviceInfo> {
+        let mut best: Option<&DeviceInfo> = None;
+        for device in &self.devices {
+            match best {
+                Some(current) if device.rank() <= current.rank() => {}
+                _ => best = Some(device),
+            }
+        }
+        best
     }
 }
 
@@ -502,9 +569,13 @@ pub struct Settings {
     pub epochs: u32,
     pub image_size: u32,
     pub batch: u32,
+    /// Пустая строка — выбор не сделан: подставляется самое производительное
+    /// доступное устройство (см. `resolve_devices`).
     pub train_device: String,
     pub fps_device: String,
     pub predict_device: String,
+    /// Устройство инференса для конкретной модели; переопределяет `predict_device`.
+    pub predict_devices: BTreeMap<String, String>,
     pub fps_duration: u32,
     pub fps_warmup: u32,
     /// Порог уверенности инференса в процентах (1–100).
@@ -524,9 +595,10 @@ impl Default for Settings {
             epochs: 5,
             image_size: 640,
             batch: 1,
-            train_device: "cpu".into(),
-            fps_device: "cpu".into(),
-            predict_device: "cpu".into(),
+            train_device: String::new(),
+            fps_device: String::new(),
+            predict_device: String::new(),
+            predict_devices: BTreeMap::new(),
             fps_duration: 10,
             fps_warmup: 10,
             predict_conf: 25,
@@ -539,8 +611,15 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| Self::parse(&raw))
             .unwrap_or_default()
+    }
+
+    /// Разбирает JSON настроек, допуская BOM в начале файла: его добавляет
+    /// часть редакторов. Без этого весь файл считался бы испорченным и
+    /// настройки (включая выбор устройства) молча сбрасывались бы.
+    fn parse(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
     }
 
     pub fn save(&self, path: &Path) {
@@ -606,6 +685,73 @@ impl Settings {
             Action::Predict => self.predict_device = device,
         }
     }
+
+    /// Текущий выбор устройства для задачи; пусто — ещё не выбран.
+    pub fn device(&self, action: Action) -> &str {
+        match action {
+            Action::Train => &self.train_device,
+            Action::Fps => &self.fps_device,
+            Action::Predict => &self.predict_device,
+        }
+    }
+
+    /// Устройство инференса: переопределение модели, затем общий выбор.
+    pub fn predict_device_for(&self, model_id: Option<&str>) -> &str {
+        model_id
+            .and_then(|id| self.predict_devices.get(id))
+            .map(String::as_str)
+            .filter(|device| !device.is_empty())
+            .unwrap_or(&self.predict_device)
+    }
+
+    /// Запоминает устройство инференса конкретной модели.
+    pub fn set_model_device(&mut self, model_id: &str, device: String) {
+        self.predict_devices.insert(model_id.to_string(), device);
+    }
+
+    /// Подставляет самое производительное устройство там, где выбор не сделан
+    /// или сохранённое устройство пропало (например, отключили GPU). Выбор
+    /// пользователя не перезаписывается, если устройство по-прежнему доступно,
+    /// а при неполном списке (torch не загрузился) — и вовсе не трогается:
+    /// иначе временный сбой стёр бы сохранённое устройство.
+    pub fn resolve_devices(&mut self, catalog: &DeviceCatalog) -> bool {
+        let Some(best) = catalog.best().map(|device| device.id.clone()) else {
+            return false;
+        };
+        let incomplete = catalog.error.is_some();
+        let mut changed = false;
+        for slot in [
+            &mut self.train_device,
+            &mut self.fps_device,
+            &mut self.predict_device,
+        ] {
+            if !slot.is_empty() && (incomplete || catalog.has(slot)) {
+                continue;
+            }
+            if *slot != best {
+                *slot = best.clone();
+                changed = true;
+            }
+        }
+        for device in self.predict_devices.values_mut() {
+            if !device.is_empty() && (incomplete || catalog.has(device)) {
+                continue;
+            }
+            if *device != best {
+                *device = best.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Убирает переопределения устройств для моделей, которых больше нет в реестре.
+    pub fn prune_model_devices(&mut self, known: &BTreeSet<String>) -> bool {
+        let before = self.predict_devices.len();
+        self.predict_devices
+            .retain(|model_id, _| known.contains(model_id));
+        self.predict_devices.len() != before
+    }
 }
 
 fn clamp_step(value: u32, delta: i32, minimum: u32, maximum: u32, step: u32) -> u32 {
@@ -613,6 +759,27 @@ fn clamp_step(value: u32, delta: i32, minimum: u32, maximum: u32, step: u32) -> 
     let change = delta as i64 * step;
     let updated = (value as i64 + change).clamp(minimum as i64, maximum as i64);
     updated as u32
+}
+
+/// Модели для пакетного запуска в порядке реестра: очередь выполнит их по одной.
+/// `only_pending` оставляет только модели без результата (необученные или
+/// ещё не измеренные).
+pub fn batch_targets(
+    models: &[ModelInfo],
+    selected: &BTreeSet<String>,
+    action: Action,
+    only_pending: bool,
+) -> Vec<String> {
+    models
+        .iter()
+        .filter(|model| selected.contains(&model.id) && model.trainable)
+        .filter(|model| match action {
+            Action::Train => !only_pending || !model.trained,
+            Action::Fps => model.predictable && (!only_pending || model.fps.is_none()),
+            Action::Predict => false,
+        })
+        .map(|model| model.id.clone())
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -815,11 +982,159 @@ mod tests {
     #[test]
     fn device_choice_is_per_action() {
         let mut settings = Settings::default();
-        assert_eq!(settings.train_device, "cpu");
-        assert_eq!(settings.fps_device, "cpu");
+        assert_eq!(settings.train_device, "", "пусто — выбор по умолчанию");
+        assert_eq!(settings.fps_device, "");
         settings.set_device(Action::Train, "cuda:0".into());
         assert_eq!(settings.train_device, "cuda:0");
-        assert_eq!(settings.fps_device, "cpu", "замер не меняет обучение");
+        assert_eq!(settings.fps_device, "", "замер не меняет обучение");
+    }
+
+    #[test]
+    fn the_most_powerful_device_is_preferred() {
+        let catalog: DeviceCatalog = serde_json::from_str(
+            r#"{
+                "devices": [
+                    {"id": "cpu", "name": "CPU", "kind": "cpu"},
+                    {"id": "mps", "name": "Apple MPS", "kind": "mps"},
+                    {"id": "cuda:0", "name": "First GPU", "kind": "cuda"},
+                    {"id": "cuda:1", "name": "Second GPU", "kind": "cuda"}
+                ],
+                "cuda": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(catalog.best().map(|device| device.id.as_str()), Some("cuda:0"));
+
+        let cpu_only: DeviceCatalog = serde_json::from_str(
+            r#"{"devices": [{"id": "cpu", "name": "CPU", "kind": "cpu"}], "cuda": false}"#,
+        )
+        .unwrap();
+        assert_eq!(cpu_only.best().map(|device| device.id.as_str()), Some("cpu"));
+        assert!(DeviceCatalog::default().best().is_none());
+    }
+
+    #[test]
+    fn empty_choices_get_the_best_device_but_saved_choices_survive() {
+        let catalog: DeviceCatalog = serde_json::from_str(
+            r#"{"devices": [
+                    {"id": "cpu", "name": "CPU", "kind": "cpu"},
+                    {"id": "cuda:0", "name": "RTX", "kind": "cuda"}
+                ], "cuda": true}"#,
+        )
+        .unwrap();
+
+        let mut settings = Settings::default();
+        assert!(settings.resolve_devices(&catalog), "пустой выбор заполняется");
+        assert_eq!(settings.train_device, "cuda:0");
+        assert_eq!(settings.fps_device, "cuda:0");
+        assert_eq!(settings.predict_device, "cuda:0");
+
+        settings.set_device(Action::Train, "cpu".into());
+        assert!(
+            !settings.resolve_devices(&catalog),
+            "явный выбор не перезаписывается"
+        );
+        assert_eq!(settings.train_device, "cpu");
+
+        settings.set_device(Action::Fps, "cuda:5".into());
+        assert!(settings.resolve_devices(&catalog), "пропавшее устройство меняется");
+        assert_eq!(settings.fps_device, "cuda:0");
+    }
+
+    #[test]
+    fn an_incomplete_device_catalog_keeps_the_saved_choice() {
+        let mut settings = Settings::default();
+        settings.train_device = "cuda:0".into();
+        let catalog: DeviceCatalog = serde_json::from_str(
+            r#"{"devices": [{"id": "cpu", "name": "CPU", "kind": "cpu"}],
+                "cuda": false, "error": "ImportError: no torch"}"#,
+        )
+        .unwrap();
+        assert!(settings.resolve_devices(&catalog));
+        assert_eq!(
+            settings.train_device, "cuda:0",
+            "временный сбой не должен стирать выбор"
+        );
+        assert_eq!(settings.fps_device, "cpu", "пустой выбор заполняется");
+        assert!(!settings.resolve_devices(&catalog), "повтор ничего не меняет");
+    }
+
+    #[test]
+    fn model_specific_inference_device_overrides_the_common_one() {
+        let mut settings = Settings::default();
+        settings.predict_device = "cuda:0".into();
+        assert_eq!(settings.predict_device_for(Some("yolov8n")), "cuda:0");
+        assert_eq!(settings.predict_device_for(None), "cuda:0");
+
+        settings.set_model_device("yolov8n", "cpu".into());
+        assert_eq!(settings.predict_device_for(Some("yolov8n")), "cpu");
+        assert_eq!(
+            settings.predict_device_for(Some("yolo26n")),
+            "cuda:0",
+            "другая модель сохраняет общий выбор"
+        );
+
+        // Пропавшее устройство модели заменяется самым мощным доступным.
+        let catalog: DeviceCatalog = serde_json::from_str(
+            r#"{"devices": [
+                    {"id": "cpu", "name": "CPU", "kind": "cpu"},
+                    {"id": "cuda:0", "name": "RTX", "kind": "cuda"}
+                ], "cuda": true}"#,
+        )
+        .unwrap();
+        settings.set_model_device("yolo26n", "cuda:9".into());
+        assert!(settings.resolve_devices(&catalog));
+        assert_eq!(settings.predict_device_for(Some("yolo26n")), "cuda:0");
+        assert_eq!(
+            settings.predict_device_for(Some("yolov8n")),
+            "cpu",
+            "сохранённый CPU не меняется"
+        );
+    }
+
+    #[test]
+    fn old_settings_keep_their_saved_device() {
+        let restored: Settings =
+            serde_json::from_str(r#"{"train_device": "cpu", "predict_device": "cuda:0"}"#)
+                .unwrap();
+        assert_eq!(restored.train_device, "cpu");
+        assert_eq!(restored.predict_device, "cuda:0");
+        assert!(restored.predict_devices.is_empty());
+    }
+
+    #[test]
+    fn batch_targets_follow_the_registry_and_pending_filter() {
+        let models: Vec<ModelInfo> = serde_json::from_str(
+            r#"[
+                {"id": "a", "task": "detect", "trainable": true, "predictable": true, "trained": true},
+                {"id": "b", "task": "detect", "trainable": true, "predictable": true, "trained": false},
+                {"id": "c", "task": "detect", "trainable": false, "predictable": true, "trained": false},
+                {"id": "d", "task": "detect", "trainable": true, "predictable": true, "trained": false,
+                 "fps": {"fps": 42.0}}
+            ]"#,
+        )
+        .unwrap();
+        let selected: BTreeSet<String> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        assert_eq!(
+            batch_targets(&models, &selected, Action::Train, false),
+            vec!["a", "b", "d"]
+        );
+        assert_eq!(
+            batch_targets(&models, &selected, Action::Train, true),
+            vec!["b", "d"],
+            "уже обученная модель пропускается"
+        );
+        assert_eq!(
+            batch_targets(&models, &selected, Action::Fps, true),
+            vec!["a", "b"],
+            "измеренная модель пропускается"
+        );
+        assert!(batch_targets(&models, &BTreeSet::new(), Action::Fps, false).is_empty());
+        assert!(batch_targets(&models, &selected, Action::Predict, false).is_empty());
     }
 
     #[test]
@@ -879,18 +1194,24 @@ mod tests {
 
     #[test]
     fn settings_survive_a_json_round_trip() {
-        let settings = Settings {
+        let mut settings = Settings {
             epochs: 12,
             image_size: 960,
             fps_device: "cuda:0".into(),
             viewer_dataset: Some("data/viewer/data.yaml".into()),
             ..Settings::default()
         };
+        settings.set_model_device("yolov8n", "cpu".into());
         let raw = serde_json::to_string(&settings).unwrap();
         let restored: Settings = serde_json::from_str(&raw).unwrap();
         assert_eq!(restored.epochs, 12);
         assert_eq!(restored.image_size, 960);
         assert_eq!(restored.fps_device, "cuda:0");
+        assert_eq!(
+            restored.predict_device_for(Some("yolov8n")),
+            "cpu",
+            "устройство модели переживает перезапуск"
+        );
         assert_eq!(
             restored.viewer_dataset_path(),
             Some("data/viewer/data.yaml")
@@ -903,6 +1224,15 @@ mod tests {
         assert_eq!(restored.epochs, 3);
         assert_eq!(restored.image_size, 640);
         assert_eq!(restored.batch, 1);
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_reset_settings() {
+        let restored = Settings::parse("\u{feff}{\"epochs\": 3, \"train_device\": \"cpu\"}")
+            .expect("BOM не должен ломать разбор");
+        assert_eq!(restored.epochs, 3);
+        assert_eq!(restored.train_device, "cpu");
+        assert!(Settings::parse("not json").is_none());
     }
 
     #[test]
@@ -973,7 +1303,7 @@ mod tests {
     fn old_settings_without_selection_use_defaults() {
         let restored: Settings = serde_json::from_str(r#"{"epochs": 3}"#).unwrap();
         assert!(restored.selected_models.is_empty());
-        assert_eq!(restored.predict_device, "cpu");
+        assert_eq!(restored.predict_device, "", "пусто — подставится лучшее");
         assert_eq!(restored.predict_conf, 25);
         assert_eq!(restored.inference_image_path(), None);
     }

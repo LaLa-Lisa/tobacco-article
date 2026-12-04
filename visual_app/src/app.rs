@@ -19,7 +19,7 @@ use crate::dataset::{
 use crate::pages::{dataset_page, fps_page, model_detail_page, models_page, training_page};
 use crate::state::{
     Action, DeviceCatalog, DeviceState, Discovery, DiscoveryState, JobState, ModelInfo, Page,
-    Phase, PredictionSummary, Settings,
+    Phase, PredictionSummary, Settings, batch_targets,
 };
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
@@ -224,6 +224,14 @@ impl VisualApp {
             self.save_settings();
         }
         self.models = discovery.models.clone();
+        let known: BTreeSet<String> = discovery
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        if self.settings.prune_model_devices(&known) {
+            self.save_settings();
+        }
         self.prune_selection();
         self.prune_detail_run();
         self.discovery = DiscoveryState::Ready(discovery);
@@ -251,8 +259,9 @@ impl VisualApp {
         }
     }
 
-    /// Применяет список устройств. Сохранённое устройство, которого больше нет
-    /// (например, отключили GPU), заменяется первым доступным — обычно `cpu`.
+    /// Применяет список устройств. Там, где выбор не сделан (или сохранённое
+    /// устройство больше недоступно), подставляется самое производительное:
+    /// CUDA быстрее Apple MPS, MPS быстрее CPU.
     fn apply_devices(
         &mut self,
         result: Result<DeviceCatalog, String>,
@@ -260,20 +269,7 @@ impl VisualApp {
     ) -> bool {
         match result {
             Ok(catalog) => {
-                let mut changed = false;
-                if let Some(first) = catalog.devices.first() {
-                    for device in [
-                        &mut self.settings.train_device,
-                        &mut self.settings.fps_device,
-                        &mut self.settings.predict_device,
-                    ] {
-                        if !catalog.has(device) {
-                            *device = first.id.clone();
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
+                if self.settings.resolve_devices(&catalog) {
                     self.save_settings();
                 }
                 self.devices = DeviceState::Ready(catalog);
@@ -770,6 +766,11 @@ impl VisualApp {
         if !model.predictable || model.task == "prompt_segment" {
             return;
         }
+        // Пока занята очередь, автоинференс не встаёт в неё: страница модели
+        // подхватит кадр, когда текущая задача завершится.
+        if self.is_system_busy() && !self.is_busy(Action::Predict, &detail.model_id) {
+            return;
+        }
         if self.is_busy(Action::Predict, &detail.model_id)
             && detail.predict_attempted.as_deref() == Some(frame.path.as_path())
         {
@@ -1140,6 +1141,14 @@ impl VisualApp {
         cx.notify();
     }
 
+    /// Запоминает устройство инференса для одной модели: у каждой модели свой
+    /// выбор, который переживает перезапуск приложения.
+    pub fn select_model_device(&mut self, model_id: &str, device: String, cx: &mut Context<Self>) {
+        self.settings.set_model_device(model_id, device);
+        self.save_settings();
+        cx.notify();
+    }
+
     /// Повторно перечисляет устройства, не перезапуская приложение.
     pub fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         self.devices = DeviceState::Loading;
@@ -1244,6 +1253,82 @@ impl VisualApp {
         self.refresh_in_flight
     }
 
+    /// Число задач действия, которые ждут в очереди или выполняются.
+    pub fn active_count(&self, action: Action) -> usize {
+        self.jobs
+            .values()
+            .filter(|job| job.action == action && job.phase.is_active())
+            .count()
+    }
+
+    /// Сколько задач стоит в очереди — по всем действиям.
+    pub fn queued_count(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Место задачи в очереди; первая — следующая после выполняющейся.
+    pub fn queue_position(&self, action: Action, model_id: &str) -> Option<usize> {
+        let key = format!("{}:{}", action.key(), model_id);
+        self.queue
+            .iter()
+            .position(|queued| *queued == key)
+            .map(|index| index + 1)
+    }
+
+    /// Идёт ли сейчас задача. Пока она идёт, остальные строки блокируются:
+    /// обучения и замеры FPS должны выполняться по одному.
+    pub fn is_system_busy(&self) -> bool {
+        self.running_job().is_some()
+    }
+
+    /// Процесс текущей задачи, если он ещё выполняется. Остановленная задача
+    /// не блокирует строки: процесс уже убит и остаётся только дождаться
+    /// события завершения, прежде чем запускать следующую из очереди.
+    fn running_job(&self) -> Option<&JobState> {
+        let running = self.running.as_ref()?;
+        self.jobs.get(&running.key).filter(|job| job.phase.is_active())
+    }
+
+    /// Подпись выполняющейся задачи: «обучение · yolov8n».
+    pub fn active_label(&self) -> Option<String> {
+        let job = self.running_job()?;
+        Some(format!("{} · {}", job.action.title(), job.model_id))
+    }
+
+    /// Состояние очереди одной строкой для панели и заголовка.
+    pub fn queue_summary(&self) -> String {
+        let queued = self.queued_count();
+        match (self.active_label(), queued) {
+            (Some(label), 0) => format!("выполняется {label}"),
+            (Some(label), queued) => format!("выполняется {label} · ждут {queued}"),
+            (None, 0) => "свободна: задачи выполняются по одной".into(),
+            (None, queued) => format!("ждут запуска: {queued}"),
+        }
+    }
+
+    /// Ставит в очередь все выбранные модели (или только без результата).
+    pub fn start_batch(&mut self, action: Action, only_pending: bool, cx: &mut Context<Self>) {
+        let targets = batch_targets(&self.models, &self.selected, action, only_pending);
+        for model_id in targets {
+            self.enqueue(action, &model_id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Останавливает выполняющуюся задачу действия и снимает его задачи из очереди.
+    pub fn stop_queue(&mut self, action: Action, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.action == action && job.phase.is_active())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            self.stop_key(&key);
+        }
+        cx.notify();
+    }
+
     pub fn enqueue(&mut self, action: Action, model_id: &str, cx: &mut Context<Self>) {
         let key = format!("{}:{}", action.key(), model_id);
         if let Some(existing) = self.jobs.get(&key) {
@@ -1298,8 +1383,13 @@ impl VisualApp {
 
     pub fn stop(&mut self, action: Action, model_id: &str, cx: &mut Context<Self>) {
         let key = format!("{}:{}", action.key(), model_id);
-        self.queue.retain(|queued| queued != &key);
-        if let Some(job) = self.jobs.get_mut(&key) {
+        self.stop_key(&key);
+        cx.notify();
+    }
+
+    fn stop_key(&mut self, key: &str) {
+        self.queue.retain(|queued| queued != key);
+        if let Some(job) = self.jobs.get_mut(key) {
             if job.phase.is_active() {
                 job.phase = Phase::Stopped;
                 job.stage = "Остановлено".into();
@@ -1314,7 +1404,6 @@ impl VisualApp {
                 }
             }
         }
-        cx.notify();
     }
 
     fn start_next(&mut self) {
@@ -1507,6 +1596,19 @@ impl VisualApp {
             .child(widgets::faint(text));
         if self.refresh_in_flight {
             status = status.child(widgets::faint("обновляю реестр…"));
+        }
+        if let Some(label) = self.active_label() {
+            status = status.child(widgets::chip(
+                format!("идёт {label}"),
+                theme::accent(),
+                theme::accent_soft(),
+            ));
+        } else if self.queued_count() > 0 {
+            status = status.child(widgets::chip(
+                format!("в очереди {}", self.queued_count()),
+                theme::warn(),
+                theme::warn_soft(),
+            ));
         }
         status.child(
             div()

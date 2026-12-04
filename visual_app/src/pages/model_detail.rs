@@ -22,7 +22,7 @@ use crate::dataset::{
     DatasetImage, LoadState, PreviewKey, PreviewOptions, PreviewSlot, prediction_color,
 };
 use crate::pages::dataset::{scrollbar, splits_block};
-use crate::pages::{device_picker, scroll_area, section_label, warnings};
+use crate::pages::{model_device_picker, scroll_area, section_label, warnings};
 use crate::state::{
     Action, ModelFps, ModelInfo, Phase, PredictionBox, PredictionSummary, RunSummary,
 };
@@ -588,11 +588,15 @@ fn inference_controls(
     let job = app.job(Action::Predict, &model.id);
     let phase = job.map(|job| job.phase).unwrap_or(Phase::Idle);
     let active = phase.is_active();
-    let ready = detail
-        .frame
-        .as_ref()
-        .map(|frame| frame.path.is_file())
-        .unwrap_or(false);
+    // Пока идёт любая задача, инференс не запускается: очередь одна на всё
+    // приложение, а параллельный прогон исказил бы замер FPS.
+    let busy_elsewhere = !active && app.is_system_busy();
+    let ready = !busy_elsewhere
+        && detail
+            .frame
+            .as_ref()
+            .map(|frame| frame.path.is_file())
+            .unwrap_or(false);
     let model_id = model.id.clone();
     let handler = cx.listener(move |this, _, _, cx| {
         if this.is_busy(Action::Predict, &model_id) {
@@ -651,6 +655,14 @@ fn inference_controls(
             first = first.child(widgets::faint(elapsed));
         }
     }
+    if busy_elsewhere {
+        first = first.child(widgets::dot(theme::warn())).child(widgets::faint(
+            match app.active_label() {
+                Some(label) => format!("заблокировано: идёт {label}"),
+                None => "ждёт очереди".to_string(),
+            },
+        ));
+    }
     card = card.child(first);
 
     if active && let Some(job) = job {
@@ -667,7 +679,7 @@ fn inference_controls(
 
     card = card
         .child(threshold_slider(app, cx))
-        .child(device_picker(app, Action::Predict, cx))
+        .child(model_device_picker(app, &model.id, cx))
         .child(
             div()
                 .flex()

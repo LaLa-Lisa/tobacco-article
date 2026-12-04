@@ -156,7 +156,7 @@ pub fn build_request(
         Action::Predict => serde_json::json!({
             "image": settings.inference_image_path(),
             "conf": PREDICT_MIN_CONF,
-            "device": settings.predict_device,
+            "device": settings.predict_device_for(Some(model_id)),
         }),
     };
     serde_json::json!({
@@ -287,14 +287,25 @@ pub fn spawn_job(
     }
 
     // Чтение stdout завершается по EOF, поэтому код возврата приходит последним
-    // и не может обогнать события панели прогресса.
+    // и не может обогнать события панели прогресса. Ожидание опрашивается
+    // короткими попытками: если поток держал бы мьютекс внутри `wait`, кнопка
+    // «Остановить» не смогла бы дождаться блокировки и убить процесс.
     let waiter = handle.clone();
     thread::spawn(move || {
-        let code = waiter
-            .lock()
-            .ok()
-            .and_then(|mut child| child.wait().ok())
-            .and_then(|status| status.code());
+        let code = loop {
+            let status = match waiter.lock() {
+                Ok(mut child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) => None,
+                    Err(_) => Some(None),
+                },
+                Err(_) => Some(None),
+            };
+            match status {
+                Some(code) => break code,
+                None => thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        };
         let _ = sender.send(AppEvent::Job {
             key,
             token,
@@ -559,6 +570,24 @@ mod tests {
         assert_eq!(request["config"]["image"], json!("frame.jpg"));
         assert_eq!(request["config"]["conf"], json!(PREDICT_MIN_CONF));
         assert_eq!(request["config"]["device"], json!("cuda:0"));
+    }
+
+    #[test]
+    fn predict_request_respects_the_model_device() {
+        let mut settings = Settings {
+            inference_image: Some("frame.jpg".into()),
+            predict_device: "cpu".into(),
+            ..Settings::default()
+        };
+        settings.set_model_device("yolov8n", "cuda:0".into());
+        let own = build_request(Action::Predict, "yolov8n", &settings, None, None);
+        assert_eq!(own["config"]["device"], json!("cuda:0"));
+        let other = build_request(Action::Predict, "yolo26n", &settings, None, None);
+        assert_eq!(
+            other["config"]["device"],
+            json!("cpu"),
+            "другая модель наследует общий выбор"
+        );
     }
 
     #[test]

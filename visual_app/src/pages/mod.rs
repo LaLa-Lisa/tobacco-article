@@ -21,6 +21,7 @@ use crate::app::{VisualApp, metric};
 use crate::state::{Action, DeviceState, JobState, ModelInfo, Page, Phase};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
+use std::path::Path;
 
 pub fn scroll_area(id: &str) -> Stateful<Div> {
     div()
@@ -62,40 +63,71 @@ pub fn warnings(items: &[String]) -> Div {
 
 /// Выбор устройства из списка, который перечисляет мост отдельной командой.
 pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp>) -> Div {
-    let current = match action {
-        Action::Train => app.settings.train_device.clone(),
-        Action::Fps => app.settings.fps_device.clone(),
-        Action::Predict => app.settings.predict_device.clone(),
+    device_picker_inner(app, action, None, cx)
+}
+
+/// Выбор устройства инференса для одной модели: свой выбор у каждой модели.
+pub fn model_device_picker(
+    app: &VisualApp,
+    model_id: &str,
+    cx: &mut Context<VisualApp>,
+) -> Div {
+    device_picker_inner(app, Action::Predict, Some(model_id.to_string()), cx)
+}
+
+fn device_picker_inner(
+    app: &VisualApp,
+    action: Action,
+    model_id: Option<String>,
+    cx: &mut Context<VisualApp>,
+) -> Div {
+    let current = match model_id.as_deref() {
+        Some(model_id) if action == Action::Predict => app
+            .settings
+            .predict_device_for(Some(model_id))
+            .to_string(),
+        _ => app.settings.device(action).to_string(),
     };
-    let mut options: Vec<(String, String)> = Vec::new();
+    let mut options: Vec<(String, String, u8)> = Vec::new();
     let mut note: Option<String> = None;
     match &app.devices {
         DeviceState::Loading => note = Some("поиск доступных устройств…".into()),
         DeviceState::Failed(message) => note = Some(message.clone()),
         DeviceState::Ready(catalog) => {
             for device in &catalog.devices {
-                options.push((device.id.clone(), device.label()));
+                options.push((device.id.clone(), device.label(), device.rank()));
             }
+            // Самое производительное — первым: именно оно выбирается по умолчанию.
+            options.sort_by(|left, right| right.2.cmp(&left.2));
             if let Some(error) = catalog.error.as_deref() {
                 note = Some(error.to_string());
             } else if !catalog.cuda {
-                note = Some("CUDA недоступна — доступен только CPU".into());
+                note = Some(if catalog.devices.iter().any(|device| device.rank() > 0) {
+                    "CUDA недоступна — доступен ускоритель".into()
+                } else {
+                    "CUDA недоступна — доступен только CPU".into()
+                });
             }
         }
     }
-    if !options.iter().any(|(id, _)| id == &current) {
-        options.insert(0, (current.clone(), format!("{current} · недоступно")));
+    if !current.is_empty() && !options.iter().any(|(id, _, _)| id == &current) {
+        options.insert(
+            0,
+            (current.clone(), format!("{current} · недоступно"), u8::MAX),
+        );
     }
 
     let mut row = div().flex().items_center().gap_1().flex_wrap();
-    for (id, label) in options {
+    for (id, label, _) in options {
         let active = id == current;
         let target = id.clone();
+        let model = model_id.clone();
         row = row.child(
             div()
                 .id(SharedString::from(format!(
-                    "device-{}-{}",
+                    "device-{}-{}-{}",
                     action.key(),
+                    model_id.as_deref().unwrap_or("all"),
                     id
                 )))
                 .flex()
@@ -123,11 +155,12 @@ pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp
                     theme::border()
                 })
                 .hover(|style| style.bg(theme::panel_hi()))
-                .on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_device(action, target.clone(), cx)
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| match (&model, action) {
+                    (Some(model), Action::Predict) => {
+                        this.select_model_device(model, target.clone(), cx)
+                    }
+                    _ => this.select_device(action, target.clone(), cx),
+                }))
                 .child(widgets::checkbox(active))
                 .child(label),
         );
@@ -137,7 +170,11 @@ pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp
         .flex()
         .flex_col()
         .gap_1()
-        .child(widgets::faint("Устройство"))
+        .child(widgets::faint(if model_id.is_some() {
+            "Устройство инференса этой модели"
+        } else {
+            "Устройство"
+        }))
         .child(row);
     if let Some(note) = note {
         let mut line = div()
@@ -155,6 +192,101 @@ pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp
         block = block.child(line);
     }
     block
+}
+
+/// Пакетные кнопки и состояние очереди: задачи выполняются строго по одной.
+pub fn queue_bar(app: &VisualApp, action: Action, cx: &mut Context<VisualApp>) -> Div {
+    let selected = app.selected_models();
+    let pending = selected
+        .iter()
+        .filter(|model| match action {
+            Action::Train => !model.trained,
+            Action::Fps => model.predictable && model.fps.is_none(),
+            Action::Predict => false,
+        })
+        .count();
+    let source_ready = app.discovery_ref().is_some()
+        && match action {
+            Action::Train => app
+                .settings
+                .dataset_path()
+                .map(|path| Path::new(path).is_file())
+                .unwrap_or(false),
+            Action::Fps => app
+                .settings
+                .images_path()
+                .map(|path| Path::new(path).exists())
+                .unwrap_or(false),
+            Action::Predict => false,
+        };
+    let all_enabled = source_ready && !selected.is_empty();
+    let pending_enabled = source_ready && pending > 0;
+    let stop_enabled = app.active_count(action) > 0;
+    let busy = app.is_system_busy();
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .flex_wrap()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::panel_soft())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    widgets::button(action.batch_label(), ButtonKind::Primary, all_enabled)
+                        .id(SharedString::from(format!(
+                            "batch-{}-all",
+                            action.key()
+                        )))
+                        .when(all_enabled, |element| {
+                            element.on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_batch(action, false, cx)
+                            }))
+                        }),
+                )
+                .child(
+                    widgets::button(action.pending_label(), ButtonKind::Ghost, pending_enabled)
+                        .id(SharedString::from(format!(
+                            "batch-{}-pending",
+                            action.key()
+                        )))
+                        .when(pending_enabled, |element| {
+                            element.on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_batch(action, true, cx)
+                            }))
+                        }),
+                )
+                .child(
+                    widgets::button("Остановить очередь", ButtonKind::Danger, stop_enabled)
+                        .id(SharedString::from(format!("stop-queue-{}", action.key())))
+                        .when(stop_enabled, |element| {
+                            element.on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_queue(action, cx)
+                            }))
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(widgets::dot(if busy {
+                    theme::accent()
+                } else {
+                    theme::faint()
+                }))
+                .child(widgets::faint(app.queue_summary())),
+        )
 }
 
 pub fn empty_selection(cx: &mut Context<VisualApp>, action: Action) -> Div {
@@ -205,6 +337,11 @@ pub fn job_row(
     let elapsed = job.map(JobState::elapsed_label).unwrap_or_default();
     let eta = job.and_then(JobState::eta_label);
     let active = phase.is_active();
+    // Пока идёт любая задача (обучение, замер или инференс), остальные строки
+    // заблокированы: одновременно ничего не запускается, иначе замер FPS
+    // искажается. Пакетные кнопки ставят модели в очередь, а не запускают разом.
+    let busy_elsewhere = !active && app.is_system_busy();
+    let blocking_label = app.active_label();
 
     let color = match phase {
         Phase::Running | Phase::Queued => theme::accent(),
@@ -230,18 +367,33 @@ pub fn job_row(
         caption_parts.push(format!("осталось ≈ {eta}"));
     }
     let caption = caption_parts.join(" · ");
-    let status_color = match phase {
-        Phase::Failed => theme::bad(),
-        Phase::Done => theme::ok(),
-        Phase::Stopped => theme::warn(),
-        Phase::Running | Phase::Queued => theme::accent(),
-        Phase::Idle => theme::faint(),
+    let status_color = if busy_elsewhere {
+        theme::warn()
+    } else {
+        match phase {
+            Phase::Failed => theme::bad(),
+            Phase::Done => theme::ok(),
+            Phase::Stopped => theme::warn(),
+            Phase::Running | Phase::Queued => theme::accent(),
+            Phase::Idle => theme::faint(),
+        }
     };
-    let status_text = match (phase, action) {
-        (Phase::Idle, Action::Train) => "готова к обучению".to_string(),
-        (Phase::Idle, Action::Fps) => "готова к замеру".to_string(),
-        (Phase::Idle, Action::Predict) => "готова к инференсу".to_string(),
-        (_, _) => job.map(JobState::status_label).unwrap_or_default(),
+    let status_text = if busy_elsewhere {
+        match blocking_label.as_deref() {
+            Some(label) => format!("заблокировано: идёт {label}"),
+            None => "ждёт очереди".to_string(),
+        }
+    } else {
+        match (phase, action) {
+            (Phase::Idle, Action::Train) => "готова к обучению".to_string(),
+            (Phase::Idle, Action::Fps) => "готова к замеру".to_string(),
+            (Phase::Idle, Action::Predict) => "готова к инференсу".to_string(),
+            (Phase::Queued, _) => match app.queue_position(action, &model.id) {
+                Some(position) => format!("в очереди · {position}-й"),
+                None => "в очереди".to_string(),
+            },
+            (_, _) => job.map(JobState::status_label).unwrap_or_default(),
+        }
     };
 
     let ready = app.discovery_ref().is_some()
@@ -266,9 +418,17 @@ pub fn job_row(
     let (button_label, kind, enabled) = if active {
         ("Остановить".to_string(), ButtonKind::Danger, true)
     } else if matches!(phase, Phase::Done | Phase::Failed | Phase::Stopped) {
-        (action.retry_label().to_string(), ButtonKind::Ghost, ready)
+        (
+            action.retry_label().to_string(),
+            ButtonKind::Ghost,
+            ready && !busy_elsewhere,
+        )
     } else {
-        (action.start_label().to_string(), ButtonKind::Primary, ready)
+        (
+            action.start_label().to_string(),
+            ButtonKind::Primary,
+            ready && !busy_elsewhere,
+        )
     };
 
     let model_id = model.id.clone();

@@ -4,7 +4,7 @@ use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px, prelude::
 
 use crate::app::VisualApp;
 use crate::bridge;
-use crate::pages::{device_picker, empty_selection, job_row, scroll_area, warnings};
+use crate::pages::{device_picker, empty_selection, job_row, queue_bar, scroll_area, warnings};
 use crate::state::{Action, Page};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
@@ -23,7 +23,7 @@ pub fn training_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
         return page.child(empty_selection(cx, Action::Train));
     }
 
-    let mut container = page;
+    let mut container = page.child(queue_bar(app, Action::Train, cx));
     if let Some(discovery) = app.discovery_ref() {
         let alerts = bridge::environment_warnings(discovery, &app.settings);
         if !alerts.is_empty() {
