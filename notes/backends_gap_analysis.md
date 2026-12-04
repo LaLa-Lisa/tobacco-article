@@ -1,7 +1,8 @@
 # Недостающие бэкенды: анализ разрыва
 
 Назначение: подготовить добавление новых провайдеров в `manual_notebooks/scripts/`.
-Это план, а не реализация: бэкенды вне `ultralytics`/`rfdetr`/`mmdetection`
+Статус на 2026-12-04: варианты MMDetection (`rtmdet`, `rtmdet-x`, `faster-rcnn`,
+`rtmdet-ins`) уже добавлены; бэкенды вне `ultralytics`/`rfdetr`/`mmdetection`
 остаются отключёнными, пока нет явной задачи на интеграцию конкретного провайдера.
 
 Срез по состоянию репозитория на 2026-12-04. Сведения о самих моделях взяты из
@@ -11,9 +12,35 @@
 и требует той же проверки, что делалась для RF-DETR (по исходникам wheel), прежде
 чем запись можно будет включить.
 
+## 0. Статус реализации
+
+**Реализовано (MMDetection):** `rtmdet` (вариант s), `rtmdet-x`, `faster-rcnn`
+(r50-fpn 1x) и `rtmdet-ins` (tiny, `segment`). Адаптер
+[scripts/backends/mmdetection.py](../manual_notebooks/scripts/backends/mmdetection.py)
+обобщён, экспорт
+[scripts/mmdet_dataset.py](../manual_notebooks/scripts/mmdet_dataset.py)
+поддерживает полигоны, реестр
+[scripts/registry.py](../manual_notebooks/scripts/registry.py) содержит
+конкретные `constructor`/`checkpoint`. Подробности — в 1.6.
+
+Проверено автономно: `tests/test_mmdetection.py` — 12 тестов; полный
+`manual_notebooks/tests` — 115 тестов, из них 6 ошибок RF-DETR (симлинки) и
+1 расхождение пути benchmark review — известные ограничения среды, не регрессии;
+`visual_app/tests` — 46 тестов; discovery показывает новые модели как
+`trainable`/`predictable`. Реальный `mmdet` в окружении не установлен, поэтому
+download/train/predict реального SDK не запускались: имена конфигов и весов
+сверены с исходниками open-mmlab v3.3.0, логика покрыта имитациями.
+
+**Остаётся планом:** остальные 12 провайдеров (YOLOv5/v6/v7/v13, DAMO-YOLO,
+RT-DETRv2, D-FINE, DEIM/DEIMv2/RT-DETRv4, TIA-YOLOv5, YOLOC-tiny, PIDNet,
+EfficientViT, WeedSense, EfficientViT-SAM). Для них нет установленных SDK и/или
+доступных весов, а правило репозитория запрещает фиктивные реализации; порядок
+интеграции — в 4.9.
+
 ## 1. Список недостающих бэкендов
 
-Источник — отключённые записи `scripts/registry.py` и `scripts/common.py`.
+Источник — отключённые записи `scripts/registry.py` и `scripts/common.py`
+(реализованные MMDetection-варианты см. в 1.6).
 
 ### 1.1. Детекция (по семействам YOLO вне Ultralytics)
 
@@ -56,17 +83,37 @@
 | --- | --- | --- |
 | `efficientvit-sam` | `mit-han-lab/efficientvit` (SAM-ветка) | только download/predict, как SAM |
 
-### 1.6. Отключённые варианты внутри уже реализованного MMDetection
+### 1.6. Варианты внутри уже реализованного MMDetection
 
-| Модель в реестре | Что не хватает | Примечание |
+**Статус: реализовано.** Вместо отключённых записей реестр содержит конкретные
+варианты официального model zoo 3.3.0 (имена сверены с `metafile.yml`):
+
+| Модель в реестре | Реализованный вариант | Задача |
 | --- | --- | --- |
-| `rtmdet`, `rtmdet-x` | другие размеры RTMDet | сейчас адаптер зашит на `rtmdet-tiny` |
-| `faster-rcnn` | Faster R-CNN (two-stage) | другая модель/конфиг |
-| `rtmdet-ins` | RTMDet instance-сегментация | нужна задача `segment` в MMDetection |
+| `rtmdet` | `rtmdet_s_8xb32-300e_coco` | detect |
+| `rtmdet-x` | `rtmdet_x_8xb32-300e_coco` | detect |
+| `faster-rcnn` | `faster-rcnn_r50_fpn_1x_coco` | detect |
+| `rtmdet-ins` | `rtmdet-ins_tiny_8xb32-300e_coco` | segment |
 
-Пункт 1.6 — это не «новый бэкенд», а расширение существующего `mmdetection`:
-`_require` сейчас жёстко принимает только `rtmdet-tiny`, а `_training_config`
-строит детекционный пайплайн. Расширение требует обобщения адаптера, а не нового модуля.
+Что изменено в `scripts/backends/mmdetection.py`:
+
+- `_require` обобщён: принимает любой конкретный `mmdetection`-вариант с
+  `constructor`+`checkpoint`, отвергает семейства без варианта и чужие бэкенды.
+- `_source` выбирает каталог конфига и URL весов по семейству: `rtmdet` —
+  `v3.0/rtmdet/{config}/{file}`, `faster_rcnn` — `v2.0/faster_rcnn/...`
+  (конфиг с дефисом, каталог весов с подчёркиванием).
+- `_training_config` получил ветку `segment`: `LoadAnnotations(with_mask=True)`,
+  `save_best='coco/segm_mAP'`; `custom_hooks` опционален (у Faster R-CNN его нет);
+  выборки копируются перед сменой `ann_file`, чтобы `test_dataloader =
+  val_dataloader` не смешивал val и test.
+- `MMDetectionPredictor.predict` возвращает маски экземпляров для `rtmdet-ins`.
+
+`scripts/mmdet_dataset.py::export_coco` теперь экспортирует и полигоны
+(`segment`): абсолютные координаты, `segmentation`, рамку и площадь.
+
+Ограничение: обучение `rtmdet-ins` требует полигональной разметки, которой
+текущий детекционный датасет не даёт; загрузка и предсказание работают, а
+обучение завершается понятной ошибкой о несовместимой разметке.
 
 ## 2. Какой формат датасета нужен каждому
 
@@ -308,11 +355,11 @@ backend_options)` с `options_for(backend)`. Все поля, управляющ
 
 ### 4.9. Порядок интеграции (рекомендация)
 
-1. Расширить существующий `mmdetection` (обобщить `_require`, добавить нужный
-   размер RTMDet; `rtmdet-ins` — после готовности сегментационной разметки).
-2. Один DETR-провайдер с COCO-экспортом и парой config+weights (RT-DETRv2 как
-   первый кандидат), чтобы отработать multi-artifact-путь в `artifacts.py` и
-   `weight.py`.
+1. **Выполнено:** расширен существующий `mmdetection` (`rtmdet`, `rtmdet-x`,
+   `faster-rcnn`, `rtmdet-ins`) — см. 1.6.
+2. **Следующий шаг:** один DETR-провайдер с COCO-экспортом и парой
+   config+weights (RT-DETRv2 как первый кандидат), чтобы отработать
+   multi-artifact-путь в `artifacts.py` и `weight.py`.
 3. Семантический провайдер (PIDNet или EfficientViT) — только как явный
    контроль «культура/сорняк/почва», после решения о классах.
 4. YOLOv5/v6/v7 и аграрные модели — только если нужен конкретный baseline;
@@ -323,7 +370,11 @@ backend_options)` с `options_for(backend)`. Все поля, управляющ
 
 ## 5. Что проверить до включения каждой записи
 
-Перед тем как снять `Disabled` у конкретного варианта, по аналогии с RF-DETR:
+Для уже реализованных MMDetection-вариантов проверены официальный репозиторий
+и тег v3.3.0, точные config/checkpoint из `metafile.yml`, формат датасета
+(COCO), совместимость задач и версия SDK. Реальный пилот на весах не выполнялся.
+
+Для новых записей, перед тем как снять `Disabled`, по аналогии с RF-DETR:
 
 - официальный репозиторий, тег/коммит и лицензия;
 - точный формат датасета (YOLO/COCO/пиксельные маски) и требуемые поля конфига;
