@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Div, IntoElement, ParentElement, PathPromptOptions, Render, SharedString, Stateful,
-    Styled, Window, div, prelude::*, px,
+    ClipboardItem, Context, Div, IntoElement, ParentElement, PathPromptOptions, Render,
+    SharedString, Stateful, Styled, Window, div, prelude::*, px,
 };
 use serde_json::Value;
 
@@ -16,7 +16,12 @@ use crate::dataset::{
     self, Browser, DatasetData, DatasetImage, GALLERY_COLUMNS, LoadState, PreviewImage, PreviewKey,
     PreviewOptions, PreviewSlot, PREVIEW_MAX_SIDE,
 };
-use crate::pages::{dataset_page, fps_page, model_detail_page, models_page, training_page};
+use crate::figures::{self, ChartsData};
+use crate::pages::{
+    charts_page, dataset_page, fps_page, model_detail_page, models_page, pipeline_page,
+    training_page,
+};
+use crate::pipeline::{self, PipelineParams, PipelineSamples, Preset, StageSet};
 use crate::state::{
     Action, DeviceCatalog, DeviceState, Discovery, DiscoveryState, JobState, ModelInfo, Page,
     Phase, PredictionSummary, Settings, batch_targets,
@@ -59,6 +64,85 @@ pub struct DetailFrame {
     pub base: PreviewSlot,
 }
 
+/// Состояние страницы «Графики»: прочитанные артефакты и открытые LaTeX-блоки.
+pub enum ChartsLoad {
+    Empty,
+    Loading,
+    Ready(ChartsData),
+}
+
+impl Default for ChartsLoad {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+/// Выгрузка одного графика в PNG через мост.
+pub enum FigureExport {
+    Pending,
+    Done(PathBuf),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub struct ChartsState {
+    pub load: ChartsLoad,
+    /// Ключи карточек, где вместо графика показан LaTeX-код.
+    pub open_latex: BTreeSet<String>,
+    /// Что и когда скопировали: подпись «скопировано» гаснет сама.
+    pub copied: Option<(String, Instant)>,
+    pub figures: HashMap<String, FigureExport>,
+    pub generation: u64,
+}
+
+/// Состояние страницы «Пайплайн»: выборка, параметры этапов и готовые панели.
+pub enum PipelineLoad {
+    Empty,
+    Loading,
+    Ready(PipelineSamples),
+    Failed(String),
+}
+
+impl Default for PipelineLoad {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+pub struct PipelineState {
+    pub load: PipelineLoad,
+    pub index: usize,
+    pub params: PipelineParams,
+    pub stages: Option<StageSet>,
+    pub stage_loading: bool,
+    pub stage_error: Option<String>,
+    /// Поколение отрисовки: ответы старых запросов отбрасываются.
+    pub generation: u64,
+}
+
+impl Default for PipelineState {
+    fn default() -> Self {
+        Self {
+            load: PipelineLoad::Empty,
+            index: 0,
+            params: PipelineParams::default(),
+            stages: None,
+            stage_loading: false,
+            stage_error: None,
+            generation: 0,
+        }
+    }
+}
+
+/// Какой канал HSV меняет ползунок.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HsvChannel {
+    HMin,
+    HMax,
+    SMin,
+    VMin,
+}
+
 pub struct VisualApp {
     pub page: Page,
     pub models: Vec<ModelInfo>,
@@ -80,6 +164,10 @@ pub struct VisualApp {
     pub browser: Browser,
     /// Открытая страница просмотра модели; `None` — обычные вкладки.
     pub detail: Option<ModelDetail>,
+    /// Страница «Графики»: таблицы, LaTeX и выгрузки PNG.
+    pub charts: ChartsState,
+    /// Страница «Пайплайн»: выборка, параметры и панели этапов.
+    pub pipeline: PipelineState,
     dataset_generation: u64,
     preview_epoch: u64,
     /// Поколение процессов моста: каждому запуску достаётся свой номер.
@@ -94,6 +182,7 @@ impl VisualApp {
         let settings_path = bridge::settings_path();
         let settings = Settings::load(&settings_path);
         let python = bridge::python_from(&settings);
+        let pipeline_params = settings.pipeline;
         let app = Self {
             page: Page::Models,
             models: Vec::new(),
@@ -110,6 +199,11 @@ impl VisualApp {
             refresh_pending: false,
             browser: Browser::default(),
             detail: None,
+            charts: ChartsState::default(),
+            pipeline: PipelineState {
+                params: pipeline_params,
+                ..PipelineState::default()
+            },
             dataset_generation: 0,
             preview_epoch: 0,
             next_token: 1,
@@ -193,6 +287,67 @@ impl VisualApp {
                 options,
                 result,
             } => self.handle_detail_frame(epoch, path, options, result, cx),
+            AppEvent::Charts { generation, data } => {
+                if generation == self.charts.generation {
+                    self.charts.load = ChartsLoad::Ready(data);
+                }
+                true
+            }
+            AppEvent::PipelineSamples { generation, result } => {
+                if generation != self.pipeline.generation {
+                    return false;
+                }
+                match result {
+                    Ok(samples) => {
+                        self.pipeline.load = PipelineLoad::Ready(samples);
+                        self.pipeline.index = 0;
+                        self.pipeline.stage_loading = true;
+                        self.pipeline.stage_error = None;
+                        self.request_pipeline_stages(cx);
+                    }
+                    Err(message) => {
+                        self.pipeline.load = PipelineLoad::Failed(message);
+                        self.pipeline.stage_loading = false;
+                    }
+                }
+                true
+            }
+            AppEvent::PipelineStages { generation, result } => {
+                if generation != self.pipeline.generation {
+                    // Ответ устаревшего запроса: текстуры всё равно нужно освободить.
+                    if let Ok(stages) = result {
+                        for texture in stages.textures() {
+                            cx.drop_image(texture, None);
+                        }
+                    }
+                    return false;
+                }
+                self.pipeline.stage_loading = false;
+                match result {
+                    Ok(stages) => {
+                        self.clear_pipeline_stages(cx);
+                        self.pipeline.stage_error = None;
+                        self.pipeline.stages = Some(stages);
+                    }
+                    Err(message) => self.pipeline.stage_error = Some(message),
+                }
+                true
+            }
+            AppEvent::Figure { key, result } => {
+                match result {
+                    Ok(path) => {
+                        self.charts
+                            .figures
+                            .insert(key, FigureExport::Done(path));
+                    }
+                    Err(message) => {
+                        self.charts
+                            .figures
+                            .insert(key, FigureExport::Failed(message));
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -995,6 +1150,265 @@ impl VisualApp {
         cx.notify();
     }
 
+    // --- страница «Графики» ---
+
+    /// Читает артефакты при первом открытии вкладки; повторно — по кнопке.
+    pub fn ensure_charts_loaded(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.charts.load, ChartsLoad::Empty) {
+            self.reload_charts(cx);
+        }
+    }
+
+    pub fn reload_charts(&mut self, cx: &mut Context<Self>) {
+        self.charts.generation = self.charts.generation.wrapping_add(1);
+        let generation = self.charts.generation;
+        self.charts.load = ChartsLoad::Loading;
+        let sender = self.sender.clone();
+        let root = bridge::repo_root();
+        std::thread::spawn(move || {
+            let data = ChartsData::load(&root);
+            let _ = sender.send(AppEvent::Charts { generation, data });
+        });
+        cx.notify();
+    }
+
+    /// Показывает LaTeX вместо таблицы или графика и обратно.
+    pub fn toggle_latex(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.charts.open_latex.remove(key) {
+            self.charts.open_latex.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn is_latex_open(&self, key: &str) -> bool {
+        self.charts.open_latex.contains(key)
+    }
+
+    pub fn copy_latex(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.charts.copied = Some((key.to_string(), Instant::now()));
+        cx.notify();
+        let weak = cx.weak_entity();
+        let key = key.to_string();
+        cx.spawn(async move |_, cx| {
+            gpui::Timer::after(Duration::from_millis(1600)).await;
+            let _ = weak.update(cx, |this, cx| {
+                let still = this
+                    .charts
+                    .copied
+                    .as_ref()
+                    .map(|(value, _)| value == &key)
+                    .unwrap_or(false);
+                if still {
+                    this.charts.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Открывает диалог сохранения и запускает рендер PNG в фоне.
+    pub fn save_chart(&mut self, figure: figures::Figure, cx: &mut Context<Self>) {
+        let directory = figures::publication_dir(&bridge::repo_root());
+        let _ = std::fs::create_dir_all(&directory);
+        let receiver = cx.prompt_for_new_path(&directory, Some(figure.file));
+        let python = self.python.clone();
+        let sender = self.sender.clone();
+        let key = figure.key.to_string();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = receiver.await else {
+                return;
+            };
+            // Диалог может вернуть каталог или имя без расширения: мост пишет
+            // только PNG, поэтому путь доводится до файла `*.png`.
+            if path.is_dir() {
+                path = path.join(figure.file);
+            }
+            let has_png = path
+                .extension()
+                .map(|extension| extension.eq_ignore_ascii_case("png"))
+                .unwrap_or(false);
+            if !has_png {
+                path.set_extension("png");
+            }
+            let spec = figure.spec(&path.to_string_lossy());
+            let _ = this.update(cx, |this, cx| {
+                this.charts
+                    .figures
+                    .insert(key.clone(), FigureExport::Pending);
+                cx.notify();
+            });
+            let python = python.clone();
+            let sender = sender.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                let result = bridge::run_figure(&python, &spec);
+                let _ = sender.send(AppEvent::Figure { key, result });
+            });
+        })
+        .detach();
+    }
+
+    // --- страница «Пайплайн» ---
+
+    /// Загружает выборку при первом открытии вкладки и перечитывает её, если
+    /// путь просмотра датасета успели сменить на вкладке «Датасет».
+    pub fn ensure_pipeline_loaded(&mut self, cx: &mut Context<Self>) {
+        let current = self
+            .settings
+            .viewer_dataset_path()
+            .or_else(|| self.settings.dataset_path())
+            .map(str::to_string);
+        let same = match (&self.pipeline.load, current.as_deref()) {
+            (PipelineLoad::Ready(samples), Some(path)) => samples.path == path,
+            _ => false,
+        };
+        if !same {
+            self.load_pipeline_samples(cx);
+        }
+    }
+
+    pub fn load_pipeline_samples(&mut self, cx: &mut Context<Self>) {
+        self.clear_pipeline_stages(cx);
+        self.pipeline.stage_error = None;
+        self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
+        let generation = self.pipeline.generation;
+        let path = self
+            .settings
+            .viewer_dataset_path()
+            .or_else(|| self.settings.dataset_path())
+            .map(str::to_string);
+        let Some(path) = path else {
+            self.pipeline.load =
+                PipelineLoad::Failed("Датасет не выбран: укажите его на вкладке «Датасет»".into());
+            self.pipeline.stage_loading = false;
+            cx.notify();
+            return;
+        };
+        self.pipeline.load = PipelineLoad::Loading;
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = pipeline::load_samples(Path::new(&path));
+            let _ = sender.send(AppEvent::PipelineSamples { generation, result });
+        });
+        cx.notify();
+    }
+
+    /// Пересчитывает панели этапов в фоне; старые ответы отбрасываются.
+    pub fn request_pipeline_stages(&mut self, cx: &mut Context<Self>) {
+        let (sample, params) = {
+            let PipelineLoad::Ready(samples) = &self.pipeline.load else {
+                return;
+            };
+            if samples.count() == 0 {
+                return;
+            }
+            let index = self.pipeline.index.min(samples.count() - 1);
+            self.pipeline.index = index;
+            let Some(sample) = samples.sample(index) else {
+                return;
+            };
+            (sample, self.pipeline.params.sanitized())
+        };
+        self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
+        let generation = self.pipeline.generation;
+        self.pipeline.stage_loading = true;
+        self.pipeline.stage_error = None;
+        let sender = self.sender.clone();
+        std::thread::spawn(move || {
+            let result = pipeline::render(&sample, params);
+            let _ = sender.send(AppEvent::PipelineStages { generation, result });
+        });
+        cx.notify();
+    }
+
+    /// Освобождает текстуры прошлого набора панелей.
+    pub fn clear_pipeline_stages(&mut self, cx: &mut Context<Self>) {
+        if let Some(stages) = self.pipeline.stages.take() {
+            for texture in stages.textures() {
+                cx.drop_image(texture, None);
+            }
+        }
+    }
+
+    pub fn step_pipeline_sample(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let count = match &self.pipeline.load {
+            PipelineLoad::Ready(samples) => samples.count(),
+            _ => 0,
+        };
+        if count == 0 {
+            return;
+        }
+        let next = (self.pipeline.index as i64 + delta as i64).rem_euclid(count as i64) as usize;
+        if next == self.pipeline.index {
+            return;
+        }
+        self.pipeline.index = next;
+        self.request_pipeline_stages(cx);
+    }
+
+    /// Ползунок меняет только значение: пересчёт идёт на отпускании.
+    pub fn set_pipeline_hsv(
+        &mut self,
+        channel: HsvChannel,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let params = &mut self.pipeline.params;
+        match channel {
+            HsvChannel::HMin => params.h_min = (fraction * 179.0).round() as u8,
+            HsvChannel::HMax => params.h_max = (fraction * 179.0).round() as u8,
+            HsvChannel::SMin => params.s_min = (fraction * 255.0).round() as u8,
+            HsvChannel::VMin => params.v_min = (fraction * 255.0).round() as u8,
+        }
+        if params.h_min > params.h_max {
+            match channel {
+                HsvChannel::HMin => params.h_max = params.h_min,
+                HsvChannel::HMax => params.h_min = params.h_max,
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Сохраняет параметры, пересчитывает этапы и запоминает выбор.
+    pub fn commit_pipeline(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.params = self.pipeline.params.sanitized();
+        self.settings.pipeline = self.pipeline.params;
+        self.save_settings();
+        self.request_pipeline_stages(cx);
+    }
+
+    pub fn apply_pipeline_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
+        self.pipeline.params = preset.params();
+        self.commit_pipeline(cx);
+    }
+
+    pub fn bump_pipeline_padding(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = (self.pipeline.params.padding as i32 + delta).clamp(0, 64) as u32;
+        if next == self.pipeline.params.padding {
+            return;
+        }
+        self.pipeline.params.padding = next;
+        self.commit_pipeline(cx);
+    }
+
+    pub fn bump_pipeline_min_area(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let next = (self.pipeline.params.min_area as i32 + delta).clamp(0, 2000) as u32;
+        if next == self.pipeline.params.min_area {
+            return;
+        }
+        self.pipeline.params.min_area = next;
+        self.commit_pipeline(cx);
+    }
+
+    pub fn toggle_pipeline_contours(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.params.filter_contours = !self.pipeline.params.filter_contours;
+        self.commit_pipeline(cx);
+    }
+
     // --- действия интерфейса ---
 
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -1003,9 +1417,14 @@ impl VisualApp {
         }
         if self.page != page {
             self.page = page;
-            if page == Page::Dataset {
-                self.ensure_viewer_loaded(cx);
-                self.sync_gallery_previews(cx);
+            match page {
+                Page::Dataset => {
+                    self.ensure_viewer_loaded(cx);
+                    self.sync_gallery_previews(cx);
+                }
+                Page::Pipeline => self.ensure_pipeline_loaded(cx),
+                Page::Charts => self.ensure_charts_loaded(cx),
+                _ => {}
             }
             cx.notify();
         }
@@ -1512,6 +1931,8 @@ impl VisualApp {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .flex_shrink()
+                    .min_w_0()
                     .child(
                         div()
                             .flex()
@@ -1519,6 +1940,7 @@ impl VisualApp {
                             .justify_center()
                             .w(px(28.))
                             .h(px(28.))
+                            .flex_shrink_0()
                             .rounded(px(8.))
                             .bg(theme::accent_soft())
                             .border_1()
@@ -1531,6 +1953,7 @@ impl VisualApp {
                         div()
                             .flex()
                             .flex_col()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_sm()
@@ -1538,7 +1961,9 @@ impl VisualApp {
                                     .text_color(theme::text())
                                     .child("visual_app"),
                             )
-                            .child(widgets::faint("детекторы табака · исследование")),
+                            .child(
+                                widgets::faint("детекторы табака · исследование").truncate(),
+                            ),
                     ),
             )
             .child(
@@ -1546,6 +1971,7 @@ impl VisualApp {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .flex_shrink_0()
                     .children(tabs),
             )
             .child(self.header_status())
@@ -1592,8 +2018,10 @@ impl VisualApp {
             .flex()
             .items_center()
             .gap_2()
+            .flex_shrink()
+            .min_w_0()
             .child(widgets::dot(color))
-            .child(widgets::faint(text));
+            .child(widgets::faint(text).truncate());
         if self.refresh_in_flight {
             status = status.child(widgets::faint("обновляю реестр…"));
         }
@@ -1672,6 +2100,8 @@ impl VisualApp {
         let page = match self.page {
             Page::Models => models_page(self, f32::from(window.viewport_size().width), cx),
             Page::Dataset => dataset_page(self, cx),
+            Page::Pipeline => pipeline_page(self, cx),
+            Page::Charts => charts_page(self, cx),
             Page::Training => training_page(self, cx),
             Page::Fps => fps_page(self, cx),
         };

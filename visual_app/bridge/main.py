@@ -5,7 +5,9 @@
     devices    — доступные устройства вычислений без импорта реестра;
     run        — одна задача (обучение, замер FPS или инференс); запрос
                  читается из stdin, ход выполнения передаётся JSONL-событиями
-                 в stdout.
+                 в stdout;
+    figure     — публикационная PNG-фигура (matplotlib); запрос читается из
+                 stdin или файла, в stdout печатается один JSON-объект.
 """
 from __future__ import annotations
 
@@ -532,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("devices", help="доступные устройства вычислений")
     run_parser = commands.add_parser("run", help="выполнить одну задачу")
     run_parser.add_argument("--request", default="-", help="путь к JSON-запросу или - для stdin")
+    figure_parser = commands.add_parser("figure", help="нарисовать публикационную фигуру")
+    figure_parser.add_argument("--request", default="-", help="путь к JSON-запросу или - для stdin")
     arguments = parser.parse_args(argv)
 
     if arguments.command == "discovery":
@@ -539,6 +543,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if arguments.command == "devices":
         print(json.dumps(devices(), ensure_ascii=False, indent=2))
+        return 0
+    if arguments.command == "figure":
+        if hasattr(sys.stderr, "reconfigure"):
+            # Ошибки фигуры содержат русский текст; stderr по умолчанию
+            # кодируется кодовой страницей консоли, а приложение ждёт UTF-8.
+            sys.stderr.reconfigure(encoding="utf-8")
+        try:
+            raw = (
+                sys.stdin.read()
+                if arguments.request == "-"
+                else Path(arguments.request).read_text(encoding="utf-8-sig")
+            )
+            import figures
+
+            result = figures.render(json.loads(raw))
+        except Exception as exc:
+            print(
+                json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
         return 0
     try:
         payload = _read_request(arguments.request)

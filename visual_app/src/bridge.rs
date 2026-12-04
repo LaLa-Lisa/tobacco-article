@@ -69,6 +69,26 @@ pub enum AppEvent {
         options: crate::dataset::PreviewOptions,
         result: Result<PreviewImage, String>,
     },
+    /// Прочитанные таблицы и графики статьи.
+    Charts {
+        generation: u64,
+        data: crate::figures::ChartsData,
+    },
+    /// Выборка страницы «Пайплайн»; `val` или первая непустая.
+    PipelineSamples {
+        generation: u64,
+        result: Result<crate::pipeline::PipelineSamples, String>,
+    },
+    /// Панели этапов конвейера для выбранного кадра и порогов.
+    PipelineStages {
+        generation: u64,
+        result: Result<crate::pipeline::StageSet, String>,
+    },
+    /// График сохранён в PNG или выгрузка не удалась.
+    Figure {
+        key: String,
+        result: Result<PathBuf, String>,
+    },
 }
 
 pub fn app_dir() -> PathBuf {
@@ -398,6 +418,64 @@ fn run_devices(python: &Path) -> Result<DeviceCatalog, String> {
     }
     let raw = String::from_utf8_lossy(&output.stdout);
     parse_device_catalog(&raw)
+}
+
+/// Рендер одного графика в PNG: `bridge/main.py figure` получает JSON со
+/// спекой и путём сохранения, а возвращает путь и размер файла.
+pub fn run_figure(python: &Path, spec: &Value) -> Result<PathBuf, String> {
+    let payload = serde_json::to_vec(spec)
+        .map_err(|error| format!("Не удалось сериализовать график: {error}"))?;
+    let mut child = command(python)
+        .arg("-u")
+        .arg(bridge_script())
+        .arg("figure")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "Не удалось запустить Python «{}»: {error}. Укажите интерпретатор в настройках \
+                 или переменной VISUAL_APP_PYTHON.",
+                python.display()
+            )
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload)
+            .map_err(|error| format!("Не удалось передать график мосту: {error}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("Не удалось дождаться рендера графика: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr
+            .lines()
+            .rev()
+            .find_map(|line| {
+                serde_json::from_str::<Value>(line.trim())
+                    .ok()
+                    .and_then(|value| value.get("error")?.as_str().map(str::to_string))
+            })
+            .or_else(|| {
+                stderr
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "мост завершил рендер с ошибкой".into());
+        return Err(message);
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(raw.trim())
+        .map_err(|error| format!("Не удалось разобрать ответ рендера: {error}"))?;
+    let path = value
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "мост не вернул путь к PNG".to_string())?;
+    Ok(PathBuf::from(path))
 }
 
 pub fn parse_device_catalog(raw: &str) -> Result<DeviceCatalog, String> {

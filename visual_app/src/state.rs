@@ -11,17 +11,28 @@ use serde::{Deserialize, Serialize};
 pub enum Page {
     Models,
     Dataset,
+    Pipeline,
+    Charts,
     Training,
     Fps,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Models, Page::Dataset, Page::Training, Page::Fps];
+    pub const ALL: [Page; 6] = [
+        Page::Models,
+        Page::Dataset,
+        Page::Pipeline,
+        Page::Charts,
+        Page::Training,
+        Page::Fps,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Page::Models => "Модели",
             Page::Dataset => "Датасет",
+            Page::Pipeline => "Пайплайн",
+            Page::Charts => "Графики",
             Page::Training => "Обучение",
             Page::Fps => "Замер FPS",
         }
@@ -31,6 +42,8 @@ impl Page {
         match self {
             Page::Models => "Доступные модели из реестра MODELS_REGESTRY",
             Page::Dataset => "Просмотр изображений датасета, боксов и масок",
+            Page::Pipeline => "Детекция табака → защитная область → HSV → маска сорняков",
+            Page::Charts => "Таблицы и графики статьи с экспортом в LaTeX и PNG",
             Page::Training => "Очередь обучения выбранных моделей",
             Page::Fps => "Измерение FPS и задержки выбранных моделей",
         }
@@ -582,6 +595,8 @@ pub struct Settings {
     pub predict_conf: u32,
     /// Отмеченные модели; выбор переживает перезапуск приложения.
     pub selected_models: Vec<String>,
+    /// Пороги и очистка конвейера маски сорняков (страница «Пайплайн»).
+    pub pipeline: crate::pipeline::PipelineParams,
 }
 
 impl Default for Settings {
@@ -603,6 +618,7 @@ impl Default for Settings {
             fps_warmup: 10,
             predict_conf: 25,
             selected_models: Vec::new(),
+            pipeline: crate::pipeline::PipelineParams::default(),
         }
     }
 }
@@ -1224,6 +1240,36 @@ mod tests {
         assert_eq!(restored.epochs, 3);
         assert_eq!(restored.image_size, 640);
         assert_eq!(restored.batch, 1);
+        assert_eq!(
+            restored.pipeline,
+            crate::pipeline::PipelineParams::default(),
+            "старый settings.json без pipeline получает пороги по умолчанию"
+        );
+    }
+
+    #[test]
+    fn pipeline_parameters_survive_a_json_round_trip() {
+        let settings = Settings {
+            pipeline: crate::pipeline::PipelineParams {
+                h_min: 40,
+                h_max: 80,
+                s_min: 50,
+                v_min: 60,
+                padding: 3,
+                min_area: 120,
+                filter_contours: false,
+            },
+            ..Settings::default()
+        };
+        let raw = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.pipeline.h_min, 40);
+        assert_eq!(restored.pipeline.h_max, 80);
+        assert_eq!(restored.pipeline.s_min, 50);
+        assert_eq!(restored.pipeline.v_min, 60);
+        assert_eq!(restored.pipeline.padding, 3);
+        assert_eq!(restored.pipeline.min_area, 120);
+        assert!(!restored.pipeline.filter_contours);
     }
 
     #[test]

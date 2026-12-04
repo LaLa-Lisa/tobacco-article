@@ -1219,7 +1219,17 @@ fn scaled_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
 }
 
 /// Превращает RGBA-канвас в текстуру: `RenderImage` ждёт порядок BGRA.
-fn into_preview(mut canvas: RgbaImage, source_width: u32, source_height: u32) -> PreviewImage {
+fn into_preview(canvas: RgbaImage, source_width: u32, source_height: u32) -> PreviewImage {
+    preview_from_rgba(canvas, source_width, source_height)
+}
+
+/// Готовая текстура из RGBA-канваса; этапы «Пайплайна» собирают её так же,
+/// как галерея датасета, и освобождают через `Context::drop_image`.
+pub fn preview_from_rgba(
+    mut canvas: RgbaImage,
+    source_width: u32,
+    source_height: u32,
+) -> PreviewImage {
     for pixel in canvas.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }

@@ -1,15 +1,19 @@
 //! Страницы приложения и общие для них элементы строки задачи.
 
+pub mod charts;
 pub mod dataset;
 pub mod fps;
 pub mod model_detail;
 pub mod models;
+pub mod pipeline;
 pub mod training;
 
+pub use charts::charts_page;
 pub use dataset::dataset_page;
 pub use fps::fps_page;
 pub use model_detail::model_detail_page;
 pub use models::models_page;
+pub use pipeline::pipeline_page;
 pub use training::training_page;
 
 use gpui::{
