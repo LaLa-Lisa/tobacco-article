@@ -1149,17 +1149,7 @@ pub fn render_preview(
         .map_err(|error| format!("Не удалось открыть {}: {error}", item.image.display()))?;
     let source_width = source.width();
     let source_height = source.height();
-    let scale =
-        (PREVIEW_MAX_SIDE as f64 / source_width.max(source_height) as f64).min(1.0);
-    let width = ((source_width as f64 * scale).round() as u32).max(1);
-    let height = ((source_height as f64 * scale).round() as u32).max(1);
-    let mut canvas = if (width, height) != (source_width, source_height) {
-        source
-            .resize_exact(width, height, FilterType::Triangle)
-            .to_rgba8()
-    } else {
-        source.to_rgba8()
-    };
+    let mut canvas = canvas_for(&source, PREVIEW_MAX_SIDE);
 
     let rows = item.label.as_deref().map(read_rows).unwrap_or_default();
 
@@ -1176,15 +1166,45 @@ pub fn render_preview(
         draw_boxes(&mut canvas, &rows);
     }
 
+    Ok(into_preview(canvas, source_width, source_height))
+}
+
+/// Загружает готовое изображение (например, аннотированный кадр инференса).
+pub fn load_image_preview(path: &Path, max_side: u32) -> Result<PreviewImage, String> {
+    let source = image::open(path)
+        .map_err(|error| format!("Не удалось открыть {}: {error}", path.display()))?;
+    let source_width = source.width();
+    let source_height = source.height();
+    let canvas = canvas_for(&source, max_side);
+    Ok(into_preview(canvas, source_width, source_height))
+}
+
+/// Уменьшает изображение до заданной длинной стороны, если оно больше.
+fn canvas_for(source: &DynamicImage, max_side: u32) -> RgbaImage {
+    let (width, height) = (source.width(), source.height());
+    let scale = (max_side as f64 / width.max(height) as f64).min(1.0);
+    let target_width = ((width as f64 * scale).round() as u32).max(1);
+    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    if (target_width, target_height) != (width, height) {
+        source
+            .resize_exact(target_width, target_height, FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        source.to_rgba8()
+    }
+}
+
+/// Превращает RGBA-канвас в текстуру: `RenderImage` ждёт порядок BGRA.
+fn into_preview(mut canvas: RgbaImage, source_width: u32, source_height: u32) -> PreviewImage {
     for pixel in canvas.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
     let frame = Frame::new(canvas);
-    Ok(PreviewImage {
+    PreviewImage {
         image: Arc::new(RenderImage::new(smallvec::smallvec![frame])),
         source_width,
         source_height,
-    })
+    }
 }
 
 fn draw_mask(canvas: &mut RgbaImage, mask: &DynamicImage, hidden: MaskClassSet) {

@@ -1,4 +1,4 @@
-"""Задачи моста: обучение одной модели и замер FPS.
+"""Задачи моста: обучение одной модели, замер FPS и пробный инференс.
 
 Логика повторяет ноутбучные сценарии, но запускается по одной модели, чтобы
 интерфейс мог показывать прогресс и ошибки отдельно для каждой строки.
@@ -18,6 +18,23 @@ MAX_IMAGES = 32
 # Последний замер FPS по каждой модели: приложение показывает его на вкладке
 # «Модели», а замеры из разных запусков переживают перезапуск интерфейса.
 FPS_RESULTS = Path(__file__).resolve().parent.parent / "fps_results.json"
+# История замеров: страница просмотра модели рисует по ней график FPS.
+FPS_HISTORY_LIMIT = 20
+# Аннотированные кадры инференса: уникальное имя на запуск, старые удаляются.
+PREDICTIONS_DIR = Path(__file__).resolve().parent.parent / "predictions"
+PREDICTION_LIMIT = 8
+PREDICTION_MAX_SIDE = 1600
+# Цвета классов на аннотированном изображении; повторяются по кругу.
+CLASS_COLORS = [
+    (255, 214, 48),
+    (26, 230, 51),
+    (255, 51, 51),
+    (96, 165, 250),
+    (192, 132, 252),
+    (251, 191, 36),
+    (45, 212, 191),
+    (244, 114, 182),
+]
 
 
 def _spec(model_id: str):
@@ -54,10 +71,34 @@ def _metrics(values) -> dict:
     return cleaned
 
 
-def _remember_fps(model_id: str, result: dict) -> None:
-    """Сохраняет последний замер, чтобы вкладка «Модели» показывала FPS."""
+def _fps_point(result: dict) -> dict | None:
+    """Один замер в том виде, в котором он хранится в истории."""
     fps = result.get("fps")
-    if not isinstance(fps, (int, float)) or fps != fps:
+    if not isinstance(fps, (int, float)) or fps != fps or fps <= 0:
+        return None
+    point = {
+        "fps": float(fps),
+        "device": result.get("device") or "",
+        "mode": result.get("mode") or "",
+        "weights_kind": result.get("weights_kind") or "",
+        "measured_at": result.get("measured_at")
+        or datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    for name in ("median_ms", "p95_ms", "mean_ms", "elapsed_s", "duration_s"):
+        value = result.get(name)
+        if isinstance(value, (int, float)) and value == value:
+            point[name] = float(value)
+    for name in ("image_count", "frames"):
+        value = result.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            point[name] = value
+    return point
+
+
+def _remember_fps(model_id: str, result: dict) -> None:
+    """Сохраняет замер в историю, чтобы вкладка «Модели» и просмотр показывали FPS."""
+    point = _fps_point(result)
+    if point is None:
         return
     entries: dict = {}
     try:
@@ -66,13 +107,18 @@ def _remember_fps(model_id: str, result: dict) -> None:
             entries = raw
     except (OSError, ValueError):
         entries = {}
-    entries[model_id] = {
-        "fps": fps,
-        "device": result.get("device") or "",
-        "mode": result.get("mode") or "",
-        "weights_kind": result.get("weights_kind") or "",
-        "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
+    record = entries.get(model_id)
+    record = record if isinstance(record, dict) else {}
+    history = record.get("history")
+    history = list(history) if isinstance(history, list) else []
+    if not history:
+        # Файл старого формата: единственный замер становится первым в истории.
+        previous = _fps_point(record) if isinstance(record.get("fps"), (int, float)) else None
+        if previous is not None:
+            history.append(previous)
+    history = [item for item in history if isinstance(item, dict)]
+    history.append(point)
+    entries[model_id] = {**point, "history": history[-FPS_HISTORY_LIMIT:]}
     try:
         FPS_RESULTS.parent.mkdir(parents=True, exist_ok=True)
         temporary = FPS_RESULTS.with_suffix(".json.tmp")
@@ -297,10 +343,189 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
     return result
 
 
+def _annotation_payload(prediction) -> list[dict]:
+    """Детекции в координатах исходного изображения для таблицы интерфейса."""
+    import numpy as np
+
+    boxes = np.asarray(prediction.boxes_xyxy, dtype=float).reshape(-1, 4)
+    scores = np.asarray(prediction.scores, dtype=float).reshape(-1)
+    class_ids = prediction.class_ids
+    class_ids = None if class_ids is None else np.asarray(class_ids).reshape(-1)
+    names = prediction.names or {}
+    detections = []
+    for index, box in enumerate(boxes):
+        score = float(scores[index]) if index < len(scores) else 0.0
+        class_id = -1
+        label = ""
+        if class_ids is not None and index < len(class_ids):
+            class_id = int(class_ids[index])
+            label = str(names.get(class_id, ""))
+        detections.append(
+            {
+                "class_id": class_id,
+                "label": label or (str(class_id) if class_id >= 0 else "object"),
+                "score": round(score, 4),
+                "box": [round(float(value), 2) for value in box],
+            }
+        )
+    return detections
+
+
+def _render_annotated(image_path: Path, prediction, detections: list[dict], destination: Path):
+    """Рисует рамки и маски поверх кадра; сохраняет PNG и возвращает его размер."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    with Image.open(image_path) as source:
+        rgb = source.convert("RGB")
+    source_width, source_height = rgb.size
+    scale = min(1.0, PREDICTION_MAX_SIDE / max(source_width, source_height))
+    width = max(1, round(source_width * scale))
+    height = max(1, round(source_height * scale))
+    if (width, height) != (source_width, source_height):
+        rgb = rgb.resize((width, height), Image.LANCZOS)
+
+    shape = getattr(prediction, "image_shape", (source_height, source_width))
+    shape_height, shape_width = int(shape[0]), int(shape[1])
+    scale_x = width / max(shape_width, 1)
+    scale_y = height / max(shape_height, 1)
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    masks = getattr(prediction, "masks", None)
+    if masks is not None:
+        masks = np.asarray(masks)
+        for index in range(min(len(detections), len(masks))):
+            class_id = max(int(detections[index]["class_id"]), 0)
+            color = CLASS_COLORS[class_id % len(CLASS_COLORS)]
+            mask = Image.fromarray((masks[index].astype(np.uint8) * 255))
+            if mask.size != (width, height):
+                mask = mask.resize((width, height), Image.NEAREST)
+            layer = Image.new("RGBA", (width, height), (*color, 89))
+            overlay = Image.composite(layer, overlay, mask)
+    canvas = Image.alpha_composite(rgb.convert("RGBA"), overlay)
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.load_default(size=max(11, round(width / 90)))
+    except TypeError:
+        font = ImageFont.load_default()
+    thickness = max(2, round(min(width, height) / 400))
+    for detection in detections:
+        x1, y1, x2, y2 = detection["box"]
+        x1, x2 = sorted((x1 * scale_x, x2 * scale_x))
+        y1, y2 = sorted((y1 * scale_y, y2 * scale_y))
+        color = CLASS_COLORS[max(int(detection["class_id"]), 0) % len(CLASS_COLORS)]
+        draw.rectangle((x1, y1, x2, y2), outline=color, width=thickness)
+        caption = f"{detection['label']} {detection['score']:.2f}"
+        left, top, right, bottom = draw.textbbox((0, 0), caption, font=font)
+        text_height = bottom - top
+        text_width = right - left
+        anchor_y = max(0, y1 - text_height - 4)
+        draw.rectangle(
+            (x1, anchor_y, x1 + text_width + 6, anchor_y + text_height + 4),
+            fill=(*color, 220),
+        )
+        draw.text((x1 + 3, anchor_y + 2), caption, fill=(20, 20, 24), font=font)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    canvas.convert("RGB").save(destination, format="PNG")
+    return width, height
+
+
+def _prune_predictions(model_id: str) -> None:
+    """Удаляет старые кадры модели: история запусков не растёт бесконечно."""
+    try:
+        files = sorted(
+            PREDICTIONS_DIR.glob(f"{model_id}-*.png"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for path in files[PREDICTION_LIMIT:]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def predict(payload: dict, progress: Progress, tap) -> dict:
+    """Пробный инференс на одном выбранном изображении."""
+    from scripts.workflows import load_model
+
+    config = payload.get("config") or {}
+    spec = _spec(payload["model_id"])
+    reason = spec.unavailable_reason("predict")
+    if reason:
+        raise RuntimeError(f"{spec.id}: {reason}")
+    if spec.task == "prompt_segment":
+        raise RuntimeError(
+            f"{spec.id}: prompt-based models need points, boxes or text, not a plain image"
+        )
+    source = str(config.get("image") or "").strip()
+    if not source:
+        raise ValueError("Не выбрано изображение для инференса")
+    image = Path(source).expanduser()
+    if not image.is_file() or image.suffix.lower() not in IMAGE_SUFFIXES:
+        raise FileNotFoundError(f"Изображение не найдено или не подходит: {image}")
+    conf = _number(config.get("conf"), 4)
+    conf = 0.25 if conf is None else min(max(conf, 0.0), 1.0)
+    device = str(config.get("device") or "cpu")
+
+    progress.update(0.05, stage="Image", detail=image.name, indeterminate=True, force=True)
+    array = _read_images([image])[0]
+    artifacts, weights_kind = _resolve_weights(spec, progress)
+    progress.update(
+        0.25,
+        stage="Loading",
+        detail=f"устройство {device}",
+        indeterminate=True,
+        force=True,
+    )
+    predictor = load_model(spec.id, artifacts, device=device)
+    progress.update(0.45, stage="Predicting", detail=image.name, indeterminate=True, force=True)
+    started = time.monotonic()
+    predictions = predictor.predict(array, conf=conf)
+    elapsed = time.monotonic() - started
+    if not predictions:
+        raise RuntimeError(f"{spec.id}: провайдер не вернул предсказаний")
+    prediction = predictions[0]
+    detections = _annotation_payload(prediction)
+
+    progress.update(
+        0.75,
+        stage="Drawing",
+        detail=f"детекций: {len(detections)}",
+        indeterminate=True,
+        force=True,
+    )
+    destination = (
+        PREDICTIONS_DIR / f"{spec.id}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}.png"
+    )
+    width, height = _render_annotated(image, prediction, detections, destination)
+    _prune_predictions(spec.id)
+    progress.update(1.0, stage="Done", detail="инференс завершён", indeterminate=False, force=True)
+    return {
+        "model_id": spec.id,
+        "image": str(image),
+        "image_width": width,
+        "image_height": height,
+        "annotated": str(destination),
+        "count": len(detections),
+        "detections": detections,
+        "conf": conf,
+        "device": device,
+        "weights": str(artifacts.checkpoint),
+        "weights_kind": weights_kind,
+        "elapsed_s": round(elapsed, 3),
+    }
+
+
 def run(payload: dict, progress: Progress, tap) -> dict:
     action = payload.get("action")
     if action == "train":
         return train(payload, progress, tap)
     if action == "fps":
         return measure_fps(payload, progress, tap)
+    if action == "predict":
+        return predict(payload, progress, tap)
     raise ValueError(f"Unknown action: {action!r}")

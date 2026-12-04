@@ -123,7 +123,7 @@ pub fn models_page(app: &VisualApp, viewport_width: f32, cx: &mut Context<Visual
             if !disabled.is_empty() {
                 let mut disabled_grid = div().grid().grid_cols(columns as u16).gap_1().w_full();
                 for model in &disabled {
-                    disabled_grid = disabled_grid.child(disabled_card(model));
+                    disabled_grid = disabled_grid.child(disabled_card(model, cx));
                 }
                 container = container.child(
                     div()
@@ -214,10 +214,29 @@ fn model_card(app: &VisualApp, model: &ModelInfo, cx: &mut Context<VisualApp>) -
                 .child(weights_marker(model)),
         );
 
-    if let Some(stats) = stats_row(model) {
-        card = card.child(stats);
-    }
-    card
+    // Строка метрик есть у всех карточек: пустое место сохраняет одинаковую
+    // высоту и положение кнопки «Просмотр» в соседних карточках.
+    card = card.child(stats_row(model).unwrap_or_else(|| div().h(px(20.))));
+    card.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(div().flex_1())
+            .child(inspect_button(&model.id, cx)),
+    )
+}
+
+/// Кнопка открытия страницы модели; клик не должен переключать выбор карточки.
+fn inspect_button(model_id: &str, cx: &mut Context<VisualApp>) -> Stateful<Div> {
+    let target = model_id.to_string();
+    widgets::button("Просмотр", ButtonKind::Ghost, true)
+        .id(SharedString::from(format!("inspect-{model_id}")))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.open_model_detail(&target, cx);
+        }))
 }
 
 /// Одна метрика обучения и последний FPS — без лишних чисел на карточке.
@@ -281,7 +300,7 @@ fn weights_marker(model: &ModelInfo) -> Div {
 }
 
 /// Компактная строка отключённой реализации: идентификатор и причина.
-fn disabled_card(model: &ModelInfo) -> Div {
+fn disabled_card(model: &ModelInfo, cx: &mut Context<VisualApp>) -> Div {
     div()
         .flex()
         .items_center()
@@ -313,4 +332,5 @@ fn disabled_card(model: &ModelInfo) -> Div {
                 ))
                 .truncate(),
         )
+        .child(inspect_button(&model.id, cx))
 }

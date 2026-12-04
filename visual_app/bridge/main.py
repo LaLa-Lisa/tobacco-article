@@ -3,16 +3,19 @@
 Подкоманды:
     discovery  — JSON-описание реестра моделей и окружения (в stdout);
     devices    — доступные устройства вычислений без импорта реестра;
-    run        — одна задача (обучение или замер FPS); запрос читается из stdin,
-                 ход выполнения передаётся JSONL-событиями в stdout.
+    run        — одна задача (обучение, замер FPS или инференс); запрос
+                 читается из stdin, ход выполнения передаётся JSONL-событиями
+                 в stdout.
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import importlib.metadata
 import json
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent
@@ -116,58 +119,265 @@ def _pick_metric(metrics, task: str) -> tuple[str, float] | None:
     return _metric_label(key), number
 
 
+# Сколько запусков и точек кривых отдавать discovery: страница просмотра
+# показывает историю, но описание реестра не должно разрастаться бесконечно.
+RUN_LIMIT = 12
+HISTORY_POINT_LIMIT = 240
+SERIES_LIMIT = 16
+FPS_HISTORY_LIMIT = 20
+
+
+def _series_label(key: str) -> str:
+    """Читаемая подпись колонки results.csv без потери раздела train/val."""
+    label = str(key).strip()
+    if label.startswith("metrics/"):
+        label = label[len("metrics/"):]
+    else:
+        label = label.replace("/", " · ")
+    return label.replace("_", " ")
+
+
+def _read_history(directory: Path) -> dict:
+    """Кривые обучения из results.csv (Ultralytics) или metrics.csv (RF-DETR).
+
+    Провайдеры пишут разные наборы колонок, поэтому берётся первый подходящий
+    CSV с числовыми колонками. Пропуски заполняются предыдущим значением,
+    чтобы точки можно было нарисовать по номеру эпохи без сдвига.
+    """
+    empty = {"epochs": [], "series": []}
+    candidates = [directory / "results.csv", directory / "metrics.csv"]
+    candidates.extend(sorted(directory.rglob("metrics.csv")))
+    seen = set()
+    for path in candidates:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        try:
+            with path.open(newline="", encoding="utf-8") as source:
+                rows = list(csv.DictReader(source))
+        except (OSError, ValueError, csv.Error):
+            continue
+        if not rows:
+            continue
+        columns = [str(name).strip() for name in rows[0] if name]
+        if len(columns) < 2:
+            continue
+        rows = rows[:HISTORY_POINT_LIMIT]
+        epoch_key = next(
+            (name for name in columns if name.lower() in {"epoch", "step", "iteration"}),
+            None,
+        )
+        epochs = []
+        for index, row in enumerate(rows):
+            number = _finite(row.get(epoch_key)) if epoch_key else None
+            if number is not None and float(number).is_integer():
+                epochs.append(int(number))
+            else:
+                epochs.append(index + 1)
+        series = []
+        for column in columns:
+            if column == epoch_key:
+                continue
+            values: list[float | None] = []
+            last = None
+            for row in rows:
+                number = _finite(row.get(column))
+                if number is not None:
+                    last = number
+                values.append(last)
+            known = [value for value in values if value is not None]
+            if len(known) < 2:
+                continue
+            first = known[0]
+            filled = [round(first if value is None else value, 6) for value in values]
+            series.append({"label": _series_label(column), "values": filled})
+        if not series:
+            continue
+        return {"epochs": epochs, "series": series[:SERIES_LIMIT]}
+    return empty
+
+
+def _display_metrics(metrics) -> dict:
+    """Понятные метрики запуска: mAP с разбивкой на рамки и маски, precision/recall."""
+    if not isinstance(metrics, dict):
+        return {}
+    displayed = {}
+    for key, value in metrics.items():
+        number = _finite(value)
+        if number is None:
+            continue
+        low = str(key).lower()
+        if "map" in low:
+            label = _metric_label(str(key))
+        elif "precision" in low:
+            label = "precision"
+        elif "recall" in low:
+            label = "recall"
+        elif "fitness" in low:
+            label = "fitness"
+        else:
+            continue
+        displayed.setdefault(label, round(number, 5))
+    return displayed
+
+
+def _run_config(record: dict) -> dict:
+    """Запрошенные параметры прогона в общем виде для карточки запуска."""
+    requested = record.get("requested_config")
+    if not isinstance(requested, dict):
+        requested = record.get("requested")
+    if not isinstance(requested, dict):
+        requested = {}
+    effective = record.get("effective_config")
+    if not isinstance(effective, dict):
+        effective = {}
+
+    def pick(*names):
+        for source in (requested, effective):
+            for name in names:
+                value = source.get(name)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                return int(value)
+        return None
+
+    device = requested.get("device") or effective.get("device") or ""
+    return {
+        "epochs": pick("epochs", "max_epochs"),
+        "image_size": pick("imgsz", "resolution", "image_size", "input_size"),
+        "batch": pick("batch", "batch_size"),
+        "device": str(device),
+    }
+
+
+def _manifest_model_id(record: dict) -> str | None:
+    model = record.get("model")
+    if isinstance(model, dict):
+        identifier = model.get("id")
+    else:
+        identifier = record.get("model_id")
+    return str(identifier) if identifier else None
+
+
+def _run_entry(spec, directory: Path):
+    """Описание одного каталога запуска; чужие модели пропускаются.
+
+    Возвращает (время изменения, словарь) — сортировка идёт по манифесту,
+    поэтому запуск без манифеста остаётся в конце, но не пропадает.
+    """
+    manifest = directory / "manifest.json"
+    record = _read_json(manifest)
+    if not isinstance(record, dict):
+        record = {}
+    identifier = _manifest_model_id(record)
+    if identifier is not None and identifier != spec.id:
+        return None
+    try:
+        modified = manifest.stat().st_mtime
+    except OSError:
+        try:
+            modified = directory.stat().st_mtime
+        except OSError:
+            return None
+    raw_metrics = record.get("metrics")
+    picked = _pick_metric(raw_metrics, spec.task)
+    history = _read_history(directory)
+    entry = {
+        "name": directory.name,
+        "status": str(record.get("status") or "unknown"),
+        "modified": datetime.fromtimestamp(modified, timezone.utc).isoformat(timespec="seconds"),
+        "directory": str(directory),
+        "metric": (
+            {"label": picked[0], "value": round(picked[1], 5), "run": directory.name}
+            if picked is not None
+            else None
+        ),
+        "metrics": _display_metrics(raw_metrics),
+        "config": _run_config(record),
+        "epoch_labels": history["epochs"],
+        "history": history["series"],
+    }
+    return modified, entry
+
+
+def _training_runs(spec, cmn) -> list[dict]:
+    """Последние запуски модели, новые первыми."""
+    runs = Path(cmn.RUNS_DIR)
+    if not runs.is_dir():
+        return []
+    entries = []
+    for directory in runs.glob(f"{spec.id}-*"):
+        if not directory.is_dir():
+            continue
+        found = _run_entry(spec, directory)
+        if found is not None:
+            entries.append(found)
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [entry for _, entry in entries[:RUN_LIMIT]]
+
+
 def _training_metric(spec, cmn) -> dict | None:
     """Единственная метрика последнего успешного обучения модели.
 
     Источник — manifest.json каталога запуска в RUNS_DIR: файл хранит
     провенанс, поэтому метрика не берётся из постороннего прогона.
     """
-    runs = Path(cmn.RUNS_DIR)
-    if not runs.is_dir():
-        return None
-    manifests = []
-    for directory in runs.glob(f"{spec.id}-*"):
-        manifest = directory / "manifest.json"
-        try:
-            modified = manifest.stat().st_mtime
-        except OSError:
-            continue
-        manifests.append((modified, manifest))
-    manifests.sort(key=lambda item: item[0], reverse=True)
-    for _, manifest in manifests:
-        record = _read_json(manifest)
-        if not isinstance(record, dict) or record.get("status") != "complete":
-            continue
-        model = record.get("model")
-        identifier = model.get("id") if isinstance(model, dict) else record.get("model_id")
-        if identifier != spec.id:
-            continue
-        picked = _pick_metric(record.get("metrics"), spec.task)
-        if picked is None:
-            continue
-        label, value = picked
-        return {"label": label, "value": round(value, 5), "run": manifest.parent.name}
+    for run in _training_runs(spec, cmn):
+        if run["status"] == "complete" and run["metric"] is not None:
+            return run["metric"]
     return None
 
 
+def _fps_point(value) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    fps = _finite(value.get("fps"))
+    if fps is None or fps <= 0:
+        return None
+    point = {
+        "fps": round(fps, 1),
+        "device": str(value.get("device") or ""),
+        "mode": str(value.get("mode") or ""),
+        "weights_kind": str(value.get("weights_kind") or ""),
+        "measured_at": str(value.get("measured_at") or ""),
+    }
+    for name in ("median_ms", "p95_ms", "mean_ms"):
+        number = _finite(value.get(name))
+        if number is not None:
+            point[name] = round(number, 2)
+    for name in ("image_count", "frames"):
+        number = _finite(value.get(name))
+        if number is not None:
+            point[name] = int(number)
+    return point
+
+
 def _fps_entries() -> dict:
+    """Последний замер и история замеров по каждой модели.
+
+    Старый файл без history читается как один замер, поэтому совместимость
+    с уже сохранёнными результатами сохраняется.
+    """
     raw = _read_json(FPS_RESULTS)
     if not isinstance(raw, dict):
         return {}
     entries = {}
     for model_id, value in raw.items():
-        if not isinstance(value, dict):
+        point = _fps_point(value)
+        if point is None:
             continue
-        fps = _finite(value.get("fps"))
-        if fps is None or fps <= 0:
-            continue
-        entries[str(model_id)] = {
-            "fps": round(fps, 1),
-            "device": str(value.get("device") or ""),
-            "mode": str(value.get("mode") or ""),
-            "weights_kind": str(value.get("weights_kind") or ""),
-            "measured_at": str(value.get("measured_at") or ""),
-        }
+        history = []
+        stored = value.get("history") if isinstance(value, dict) else None
+        if isinstance(stored, list):
+            for item in stored:
+                saved = _fps_point(item)
+                if saved is not None:
+                    history.append(saved)
+        if not history:
+            history = [point]
+        elif history[-1] != point:
+            history.append(point)
+        entries[str(model_id)] = {**point, "history": history[-FPS_HISTORY_LIMIT:]}
     return entries
 
 
@@ -179,6 +389,15 @@ def _model_entry(spec, cmn, fps_entries: dict) -> dict:
     except Exception:
         trained = None
     pretrained = cmn.ORIGINAL_WEIGHTS_DIR / spec.checkpoint if spec.checkpoint else None
+    runs = _training_runs(spec, cmn)
+    metric = next(
+        (
+            run["metric"]
+            for run in runs
+            if run["status"] == "complete" and run["metric"] is not None
+        ),
+        None,
+    )
     return {
         "id": spec.id,
         "backend": spec.backend,
@@ -192,8 +411,11 @@ def _model_entry(spec, cmn, fps_entries: dict) -> dict:
         "pretrained": bool(pretrained is not None and _exists(pretrained)),
         "train_blocker": spec.unavailable_reason("train"),
         "predict_blocker": spec.unavailable_reason("predict"),
-        "metric": _training_metric(spec, cmn) if trained is not None else None,
+        "metric": metric,
         "fps": fps_entries.get(spec.id),
+        # Полная история нужна странице просмотра модели; карточка берёт
+        # из неё только последние metric и fps.
+        "runs": runs,
     }
 
 

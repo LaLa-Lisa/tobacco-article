@@ -52,6 +52,12 @@ pub enum AppEvent {
         key: PreviewKey,
         result: Result<PreviewImage, String>,
     },
+    /// Аннотированный кадр последнего инференса модели.
+    InferencePreview {
+        epoch: u64,
+        path: String,
+        result: Result<PreviewImage, String>,
+    },
 }
 
 pub fn app_dir() -> PathBuf {
@@ -135,6 +141,11 @@ pub fn build_request(
             "duration_s": settings.fps_duration,
             "warmup_frames": settings.fps_warmup,
             "device": settings.fps_device,
+        }),
+        Action::Predict => serde_json::json!({
+            "image": settings.inference_image_path(),
+            "conf": settings.predict_conf as f64 / 100.0,
+            "device": settings.predict_device,
         }),
     };
     serde_json::json!({
@@ -517,6 +528,22 @@ mod tests {
         assert_eq!(request["config"]["warmup_frames"], json!(20));
         assert_eq!(request["config"]["images"], json!("val.txt"));
         assert_eq!(request["config"]["device"], json!("cpu"));
+    }
+
+    #[test]
+    fn predict_request_uses_inference_settings() {
+        let settings = Settings {
+            inference_image: Some("frame.jpg".into()),
+            predict_device: "cuda:0".into(),
+            predict_conf: 35,
+            ..Settings::default()
+        };
+        let request = build_request(Action::Predict, "yolov8n", &settings, None, None);
+        assert_eq!(request["action"], json!("predict"));
+        assert_eq!(request["model_id"], json!("yolov8n"));
+        assert_eq!(request["config"]["image"], json!("frame.jpg"));
+        assert_eq!(request["config"]["conf"], json!(0.35));
+        assert_eq!(request["config"]["device"], json!("cuda:0"));
     }
 
     #[test]

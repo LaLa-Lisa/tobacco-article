@@ -41,6 +41,8 @@ impl Page {
 pub enum Action {
     Train,
     Fps,
+    /// Пробный инференс на выбранном изображении (страница просмотра модели).
+    Predict,
 }
 
 impl Action {
@@ -48,6 +50,7 @@ impl Action {
         match self {
             Action::Train => "train",
             Action::Fps => "fps",
+            Action::Predict => "predict",
         }
     }
 
@@ -55,6 +58,7 @@ impl Action {
         match self {
             Action::Train => "Обучить",
             Action::Fps => "Замерить FPS",
+            Action::Predict => "Запустить инференс",
         }
     }
 
@@ -62,6 +66,7 @@ impl Action {
         match self {
             Action::Train => "Обучить заново",
             Action::Fps => "Повторить замер",
+            Action::Predict => "Повторить инференс",
         }
     }
 }
@@ -98,6 +103,157 @@ pub struct ModelInfo {
     /// Последний замер FPS, сохранённый мостом на вкладке «Замер FPS».
     #[serde(default)]
     pub fps: Option<ModelFps>,
+    /// Запуски обучения из `experiments/reproductions`, новые первыми.
+    #[serde(default)]
+    pub runs: Vec<RunSummary>,
+}
+
+/// Один запуск обучения: каталог, статус, параметры и кривые по эпохам.
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct RunSummary {
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub modified: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub metric: Option<ModelMetric>,
+    /// Отображаемые метрики запуска: «mAP50-95» → 0.206.
+    #[serde(default)]
+    pub metrics: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub config: RunConfig,
+    #[serde(default)]
+    pub epoch_labels: Vec<f64>,
+    /// Кривые обучения из results.csv/metrics.csv.
+    #[serde(default)]
+    pub history: Vec<RunSeries>,
+}
+
+impl RunSummary {
+    pub fn short_name(&self) -> String {
+        // Имя каталога — «модель-время-хеш»; хвост достаточно различим.
+        let parts: Vec<&str> = self.name.split('-').collect();
+        if parts.len() > 2 {
+            parts[parts.len() - 2..].join("-")
+        } else {
+            self.name.clone()
+        }
+    }
+
+    pub fn config_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(epochs) = self.config.epochs {
+            parts.push(format!("{epochs} эпох"));
+        }
+        if let Some(size) = self.config.image_size {
+            parts.push(format!("{size} px"));
+        }
+        if let Some(batch) = self.config.batch {
+            parts.push(format!("батч {batch}"));
+        }
+        if !self.config.device.is_empty() {
+            parts.push(self.config.device.clone());
+        }
+        if self.modified.is_empty() {
+            parts.join(" · ")
+        } else {
+            let date = self.modified.replace('T', " ");
+            parts.push(date.trim_end_matches("+00:00").to_string());
+            parts.join(" · ")
+        }
+    }
+
+    /// Кривые метрик качества для графика: mAP-серии, лучшие первыми.
+    pub fn metric_series(&self) -> Vec<&RunSeries> {
+        let mut series: Vec<&RunSeries> = self
+            .history
+            .iter()
+            .filter(|series| series.is_metric() && series.is_drawable())
+            .collect();
+        series.sort_by_key(|series| series.metric_rank());
+        series.truncate(4);
+        series
+    }
+
+    /// Кривые потерь для графика: train/val box_loss в приоритете.
+    pub fn loss_series(&self) -> Vec<&RunSeries> {
+        let mut series: Vec<&RunSeries> = self
+            .history
+            .iter()
+            .filter(|series| series.is_loss() && series.is_drawable())
+            .collect();
+        series.sort_by_key(|series| series.loss_rank());
+        series.truncate(4);
+        series
+    }
+}
+
+/// Параметры прогона, общие для разных провайдеров.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct RunConfig {
+    #[serde(default)]
+    pub epochs: Option<u32>,
+    #[serde(default)]
+    pub image_size: Option<u32>,
+    #[serde(default)]
+    pub batch: Option<u32>,
+    #[serde(default)]
+    pub device: String,
+}
+
+/// Одна кривая обучения из CSV провайдера.
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
+pub struct RunSeries {
+    pub label: String,
+    #[serde(default)]
+    pub values: Vec<f64>,
+}
+
+impl RunSeries {
+    fn low(&self) -> String {
+        self.label.to_lowercase()
+    }
+
+    pub fn is_metric(&self) -> bool {
+        let low = self.low();
+        low.contains("map") && !low.contains("ema")
+    }
+
+    pub fn is_loss(&self) -> bool {
+        self.low().contains("loss")
+    }
+
+    pub fn is_drawable(&self) -> bool {
+        self.values.iter().any(|value| value.is_finite())
+    }
+
+    fn metric_rank(&self) -> u8 {
+        let low = self.low();
+        if low.contains("50-95") {
+            0
+        } else if low.contains("map50") {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn loss_rank(&self) -> u8 {
+        let low = self.low();
+        if low.contains("box") {
+            0
+        } else if low.contains("loss") {
+            1
+        } else {
+            2
+        }
+    }
 }
 
 /// Метрика обучения из манифеста каталога запуска.
@@ -117,7 +273,7 @@ impl ModelMetric {
     }
 }
 
-/// Последний замер скорости для модели.
+/// Один замер скорости: последний замер и точки истории имеют один вид.
 #[derive(Clone, Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct ModelFps {
@@ -130,6 +286,17 @@ pub struct ModelFps {
     pub weights_kind: String,
     #[serde(default)]
     pub measured_at: String,
+    #[serde(default)]
+    pub median_ms: Option<f64>,
+    #[serde(default)]
+    pub p95_ms: Option<f64>,
+    #[serde(default)]
+    pub mean_ms: Option<f64>,
+    #[serde(default)]
+    pub image_count: Option<u32>,
+    /// Все сохранённые замеры этой модели, новые последними.
+    #[serde(default)]
+    pub history: Vec<ModelFps>,
 }
 
 impl ModelFps {
@@ -141,6 +308,49 @@ impl ModelFps {
             format!("{:.1} FPS · {}", self.fps, self.device)
         }
     }
+}
+
+/// Ответ моста на пробный инференс: аннотированный кадр и список детекций.
+#[derive(Clone, Debug, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct PredictionSummary {
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub image_width: u32,
+    #[serde(default)]
+    pub image_height: u32,
+    /// Путь к PNG с рамками и масками; уникален для каждого запуска.
+    #[serde(default)]
+    pub annotated: String,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub detections: Vec<PredictionBox>,
+    #[serde(default)]
+    pub conf: f64,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub weights_kind: String,
+    #[serde(default)]
+    pub elapsed_s: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[allow(dead_code)]
+pub struct PredictionBox {
+    #[serde(default)]
+    pub class_id: i64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub score: f64,
+    /// Координаты xyxy в пикселях исходного изображения (в JSON поле `box`).
+    #[serde(rename = "box", default)]
+    pub xyxy: [f64; 4],
 }
 
 impl ModelInfo {
@@ -173,6 +383,19 @@ impl ModelInfo {
             .as_deref()
             .or(self.predict_blocker.as_deref())
             .filter(|reason| !reason.is_empty())
+    }
+
+    pub fn run_named(&self, name: &str) -> Option<&RunSummary> {
+        self.runs.iter().find(|run| run.name == name)
+    }
+
+    /// Точки истории замеров; для файла без истории — единственный замер.
+    pub fn fps_history(&self) -> Vec<&ModelFps> {
+        match &self.fps {
+            Some(fps) if !fps.history.is_empty() => fps.history.iter().collect(),
+            Some(fps) => vec![fps],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -273,13 +496,20 @@ pub struct Settings {
     pub dataset: Option<String>,
     pub viewer_dataset: Option<String>,
     pub images: Option<String>,
+    /// Изображение для пробного инференса на странице просмотра модели.
+    pub inference_image: Option<String>,
     pub epochs: u32,
     pub image_size: u32,
     pub batch: u32,
     pub train_device: String,
     pub fps_device: String,
+    pub predict_device: String,
     pub fps_duration: u32,
     pub fps_warmup: u32,
+    /// Порог уверенности инференса в процентах (1–100).
+    pub predict_conf: u32,
+    /// Отмеченные модели; выбор переживает перезапуск приложения.
+    pub selected_models: Vec<String>,
 }
 
 impl Default for Settings {
@@ -289,13 +519,17 @@ impl Default for Settings {
             dataset: None,
             viewer_dataset: None,
             images: None,
+            inference_image: None,
             epochs: 5,
             image_size: 640,
             batch: 1,
             train_device: "cpu".into(),
             fps_device: "cpu".into(),
+            predict_device: "cpu".into(),
             fps_duration: 10,
             fps_warmup: 10,
+            predict_conf: 25,
+            selected_models: Vec::new(),
         }
     }
 }
@@ -328,6 +562,13 @@ impl Settings {
         self.images.as_deref().filter(|value| !value.is_empty())
     }
 
+    /// Путь к изображению для пробного инференса.
+    pub fn inference_image_path(&self) -> Option<&str> {
+        self.inference_image
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    }
+
     pub fn bump_epochs(&mut self, delta: i32) {
         self.epochs = clamp_step(self.epochs, delta, 1, 500, 1);
     }
@@ -338,6 +579,11 @@ impl Settings {
 
     pub fn bump_warmup(&mut self, delta: i32) {
         self.fps_warmup = clamp_step(self.fps_warmup, delta, 1, 500, 5);
+    }
+
+    /// Порог уверенности меняется шагом 5 % в диапазоне 1–100 %.
+    pub fn bump_conf(&mut self, delta: i32) {
+        self.predict_conf = clamp_step(self.predict_conf, delta, 1, 100, 5);
     }
 
     pub fn cycle_image_size(&mut self) {
@@ -356,6 +602,7 @@ impl Settings {
         match action {
             Action::Train => self.train_device = device,
             Action::Fps => self.fps_device = device,
+            Action::Predict => self.predict_device = device,
         }
     }
 }
@@ -701,6 +948,137 @@ mod tests {
         job.eta = Some(75.0);
         job.phase = Phase::Done;
         assert_eq!(job.eta_label(), None);
+    }
+
+    #[test]
+    fn selected_models_survive_a_json_round_trip() {
+        let settings = Settings {
+            selected_models: vec!["yolo26n".into(), "yolov8s".into()],
+            predict_conf: 40,
+            inference_image: Some("data/frame.jpg".into()),
+            ..Settings::default()
+        };
+        let raw = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.selected_models, vec!["yolo26n", "yolov8s"]);
+        assert_eq!(restored.predict_conf, 40);
+        assert_eq!(restored.inference_image_path(), Some("data/frame.jpg"));
+    }
+
+    #[test]
+    fn old_settings_without_selection_use_defaults() {
+        let restored: Settings = serde_json::from_str(r#"{"epochs": 3}"#).unwrap();
+        assert!(restored.selected_models.is_empty());
+        assert_eq!(restored.predict_device, "cpu");
+        assert_eq!(restored.predict_conf, 25);
+        assert_eq!(restored.inference_image_path(), None);
+    }
+
+    #[test]
+    fn confidence_steps_within_percent_bounds() {
+        let mut settings = Settings::default();
+        settings.predict_conf = 10;
+        settings.bump_conf(-1);
+        assert_eq!(settings.predict_conf, 5);
+        settings.bump_conf(-5);
+        assert_eq!(settings.predict_conf, 1);
+        settings.predict_conf = 98;
+        settings.bump_conf(1);
+        assert_eq!(settings.predict_conf, 100);
+    }
+
+    #[test]
+    fn run_history_separates_metrics_and_losses() {
+        let raw = r#"{
+            "id": "yolov8n",
+            "task": "detect",
+            "runs": [{
+                "name": "yolov8n-20261204T090428Z-fde0d6f7",
+                "status": "complete",
+                "epoch_labels": [1, 2, 3],
+                "metrics": {"mAP50-95": 0.206, "precision": 0.549},
+                "config": {"epochs": 8, "image_size": 640, "batch": 1, "device": "cuda:0"},
+                "history": [
+                    {"label": "mAP50", "values": [0.1, 0.2, 0.25]},
+                    {"label": "mAP50-95", "values": [0.05, 0.12, 0.2]},
+                    {"label": "train · box loss", "values": [2.0, 1.5, 1.2]},
+                    {"label": "val · box loss", "values": [1.8, 1.4, 1.1]},
+                    {"label": "lr", "values": [0.01, 0.01, 0.01]}
+                ]
+            }]
+        }"#;
+        let model: ModelInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(model.runs.len(), 1);
+        let run = &model.runs[0];
+        assert_eq!(run.short_name(), "20261204T090428Z-fde0d6f7");
+        assert!(run.config_label().contains("8 эпох"));
+        let metrics: Vec<&str> = run
+            .metric_series()
+            .iter()
+            .map(|series| series.label.as_str())
+            .collect();
+        assert_eq!(metrics, vec!["mAP50-95", "mAP50"]);
+        let losses: Vec<&str> = run
+            .loss_series()
+            .iter()
+            .map(|series| series.label.as_str())
+            .collect();
+        assert_eq!(losses.len(), 2);
+        assert!(losses.iter().all(|label| label.contains("box loss")));
+    }
+
+    #[test]
+    fn fps_history_falls_back_to_the_latest_measurement() {
+        let raw = r#"{
+            "id": "yolov8n",
+            "task": "detect",
+            "fps": {
+                "fps": 120.0,
+                "device": "cpu",
+                "history": [
+                    {"fps": 100.0, "device": "cpu"},
+                    {"fps": 120.0, "device": "cuda:0", "median_ms": 8.0}
+                ]
+            }
+        }"#;
+        let model: ModelInfo = serde_json::from_str(raw).unwrap();
+        let history = model.fps_history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].device, "cuda:0");
+        assert_eq!(history[1].median_ms, Some(8.0));
+
+        let legacy: ModelInfo =
+            serde_json::from_str(r#"{"id": "m", "task": "detect", "fps": {"fps": 12.0}}"#).unwrap();
+        assert_eq!(legacy.fps_history().len(), 1);
+        assert_eq!(legacy.fps_history()[0].fps, 12.0);
+    }
+
+    #[test]
+    fn prediction_summary_parses_bridge_result() {
+        let raw = r#"{
+            "model_id": "yolov8n",
+            "image": "C:\\data\\frame.jpg",
+            "image_width": 1280,
+            "image_height": 720,
+            "annotated": "C:\\visual_app\\predictions\\yolov8n-1.png",
+            "count": 1,
+            "conf": 0.25,
+            "device": "cuda:0",
+            "weights_kind": "pretrained",
+            "elapsed_s": 0.042,
+            "detections": [{
+                "class_id": 0,
+                "label": "tobacco",
+                "score": 0.87,
+                "box": [10.0, 20.0, 110.0, 220.0]
+            }]
+        }"#;
+        let summary: PredictionSummary = serde_json::from_str(raw).unwrap();
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.detections.len(), 1);
+        assert_eq!(summary.detections[0].label, "tobacco");
+        assert_eq!(summary.detections[0].xyxy, [10.0, 20.0, 110.0, 220.0]);
+        assert_eq!(summary.image_width, 1280);
     }
 }
 

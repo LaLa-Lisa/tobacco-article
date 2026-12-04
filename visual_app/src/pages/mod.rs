@@ -2,11 +2,13 @@
 
 pub mod dataset;
 pub mod fps;
+pub mod model_detail;
 pub mod models;
 pub mod training;
 
 pub use dataset::dataset_page;
 pub use fps::fps_page;
+pub use model_detail::model_detail_page;
 pub use models::models_page;
 pub use training::training_page;
 
@@ -63,6 +65,7 @@ pub fn device_picker(app: &VisualApp, action: Action, cx: &mut Context<VisualApp
     let current = match action {
         Action::Train => app.settings.train_device.clone(),
         Action::Fps => app.settings.fps_device.clone(),
+        Action::Predict => app.settings.predict_device.clone(),
     };
     let mut options: Vec<(String, String)> = Vec::new();
     let mut note: Option<String> = None;
@@ -158,6 +161,7 @@ pub fn empty_selection(cx: &mut Context<VisualApp>, action: Action) -> Div {
     let title = match action {
         Action::Train => "Нет моделей для обучения",
         Action::Fps => "Нет моделей для замера",
+        Action::Predict => "Нет модели для инференса",
     };
     div()
         .flex()
@@ -236,6 +240,7 @@ pub fn job_row(
     let status_text = match (phase, action) {
         (Phase::Idle, Action::Train) => "готова к обучению".to_string(),
         (Phase::Idle, Action::Fps) => "готова к замеру".to_string(),
+        (Phase::Idle, Action::Predict) => "готова к инференсу".to_string(),
         (_, _) => job.map(JobState::status_label).unwrap_or_default(),
     };
 
@@ -250,6 +255,11 @@ pub fn job_row(
                 .settings
                 .images_path()
                 .map(|path| std::path::Path::new(path).exists())
+                .unwrap_or(false),
+            Action::Predict => app
+                .settings
+                .inference_image_path()
+                .map(|path| std::path::Path::new(path).is_file())
                 .unwrap_or(false),
         };
 
@@ -440,6 +450,14 @@ fn result_line(action: Action, result: &Value) -> Div {
             format!(
                 "{fps:.1} FPS · медиана {median:.1} мс · p95 {p95:.1} мс · {device} · {weights}"
             )
+        }
+        Action::Predict => {
+            let count = result.get("count").and_then(Value::as_u64).unwrap_or(0);
+            let device = result
+                .get("device")
+                .and_then(Value::as_str)
+                .unwrap_or("cpu");
+            format!("{count} детекций · {device}")
         }
     };
     div()

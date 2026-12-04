@@ -2,6 +2,7 @@
 
 mod app;
 mod bridge;
+mod charts;
 mod dataset;
 mod pages;
 mod state;

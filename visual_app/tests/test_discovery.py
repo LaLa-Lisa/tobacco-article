@@ -1,4 +1,4 @@
-"""Проверки discovery: метрика обучения и сохранённый замер FPS."""
+"""Проверки discovery: история обучения, сохранённые замеры FPS и инференс."""
 from __future__ import annotations
 
 import json
@@ -161,6 +161,241 @@ class FpsStoreTests(unittest.TestCase):
             with mock.patch.object(jobs, "FPS_RESULTS", store):
                 jobs._remember_fps("yolo26n", {"fps": None, "device": "cpu"})
             self.assertFalse(store.exists())
+
+    def test_history_appends_and_keeps_the_latest_measurement(self) -> None:
+        with temp_directory() as directory:
+            store = directory / "fps_results.json"
+            with mock.patch.object(jobs, "FPS_RESULTS", store):
+                jobs._remember_fps(
+                    "yolo26n", {"fps": 100.0, "device": "cpu", "median_ms": 9.5}
+                )
+                jobs._remember_fps("yolo26n", {"fps": 120.0, "device": "cuda:0"})
+            saved = json.loads(store.read_text(encoding="utf-8"))
+            record = saved["yolo26n"]
+            self.assertEqual(record["fps"], 120.0)
+            self.assertEqual(
+                [point["fps"] for point in record["history"]], [100.0, 120.0]
+            )
+            self.assertEqual(record["history"][0]["median_ms"], 9.5)
+            self.assertTrue(record["history"][1]["measured_at"])
+
+    def test_legacy_entry_migrates_into_history(self) -> None:
+        with temp_directory() as directory:
+            store = directory / "fps_results.json"
+            store.write_text(
+                json.dumps({"yolo26n": {"fps": 90.0, "device": "cpu"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(jobs, "FPS_RESULTS", store):
+                jobs._remember_fps("yolo26n", {"fps": 110.0, "device": "cpu"})
+            record = json.loads(store.read_text(encoding="utf-8"))["yolo26n"]
+            self.assertEqual(
+                [point["fps"] for point in record["history"]], [90.0, 110.0]
+            )
+
+    def test_history_is_capped(self) -> None:
+        with temp_directory() as directory:
+            store = directory / "fps_results.json"
+            with mock.patch.object(jobs, "FPS_RESULTS", store):
+                for index in range(jobs.FPS_HISTORY_LIMIT + 3):
+                    jobs._remember_fps("yolo26n", {"fps": 100.0 + index})
+            record = json.loads(store.read_text(encoding="utf-8"))["yolo26n"]
+            self.assertEqual(len(record["history"]), jobs.FPS_HISTORY_LIMIT)
+            self.assertEqual(record["history"][-1]["fps"], 100.0 + jobs.FPS_HISTORY_LIMIT + 2)
+
+
+class TrainingRunsTests(unittest.TestCase):
+    def test_run_config_history_and_metric_are_collected(self) -> None:
+        with temp_directory() as directory:
+            runs = Path(directory)
+            run = runs / "yolov8s-20260101T000000Z-abcd1234"
+            run.mkdir()
+            (run / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "status": "complete",
+                        "model": {"id": "yolov8s"},
+                        "requested_config": {
+                            "epochs": 2,
+                            "imgsz": 640,
+                            "batch": 1,
+                            "device": "cuda:0",
+                        },
+                        "metrics": {
+                            "metrics/mAP50(B)": 0.3,
+                            "metrics/mAP50-95(B)": 0.2,
+                            "metrics/precision(B)": 0.4,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (run / "results.csv").write_text(
+                "epoch,metrics/mAP50-95(B),train/box_loss\n1,0.1,2.0\n2,0.2,1.5\n",
+                encoding="utf-8",
+            )
+            cmn = SimpleNamespace(RUNS_DIR=runs)
+            spec = SimpleNamespace(id="yolov8s", task="detect")
+            entries = main._training_runs(spec, cmn)
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry["status"], "complete")
+            self.assertEqual(entry["config"]["epochs"], 2)
+            self.assertEqual(entry["config"]["image_size"], 640)
+            self.assertEqual(entry["config"]["batch"], 1)
+            self.assertEqual(entry["config"]["device"], "cuda:0")
+            self.assertEqual(entry["epoch_labels"], [1, 2])
+            labels = [series["label"] for series in entry["history"]]
+            self.assertIn("mAP50-95(B)", labels)
+            self.assertIn("train · box loss", labels)
+            self.assertEqual(entry["metric"]["label"], "mAP50-95")
+            self.assertAlmostEqual(entry["metric"]["value"], 0.2)
+            self.assertAlmostEqual(entry["metrics"]["mAP50"], 0.3)
+            self.assertAlmostEqual(entry["metrics"]["precision"], 0.4)
+
+    def test_history_fills_gaps_and_skips_non_numeric_columns(self) -> None:
+        with temp_directory() as directory:
+            run = Path(directory) / "yolov8s-run"
+            run.mkdir()
+            (run / "results.csv").write_text(
+                "epoch,metrics/mAP50-95(B),note\n1,0.1,a\n2,,b\n3,0.3,c\n",
+                encoding="utf-8",
+            )
+            history = main._read_history(run)
+            self.assertEqual(history["epochs"], [1, 2, 3])
+            self.assertEqual(len(history["series"]), 1)
+            self.assertEqual(history["series"][0]["values"], [0.1, 0.1, 0.3])
+
+    def test_runs_are_sorted_newest_first(self) -> None:
+        with temp_directory() as directory:
+            runs = Path(directory)
+            for name, modified, value in (
+                ("yolov8s-old", 1_000.0, 0.1),
+                ("yolov8s-new", 2_000.0, 0.2),
+            ):
+                run = runs / name
+                run.mkdir()
+                manifest = run / "manifest.json"
+                manifest.write_text(
+                    json.dumps(
+                        {
+                            "status": "complete",
+                            "model": {"id": "yolov8s"},
+                            "metrics": {"metrics/mAP50-95(B)": value},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(manifest, (modified, modified))
+            cmn = SimpleNamespace(RUNS_DIR=runs)
+            spec = SimpleNamespace(id="yolov8s", task="detect")
+            entries = main._training_runs(spec, cmn)
+            self.assertEqual([entry["name"] for entry in entries], ["yolov8s-new", "yolov8s-old"])
+
+    def test_foreign_run_is_not_listed(self) -> None:
+        with temp_directory() as directory:
+            run = Path(directory) / "yolo26n-1"
+            run.mkdir()
+            (run / "manifest.json").write_text(
+                json.dumps({"status": "complete", "model": {"id": "yolo26n"}}),
+                encoding="utf-8",
+            )
+            cmn = SimpleNamespace(RUNS_DIR=Path(directory))
+            spec = SimpleNamespace(id="yolov8s", task="detect")
+            self.assertEqual(main._training_runs(spec, cmn), [])
+
+
+class FpsDiscoveryTests(unittest.TestCase):
+    def test_discovery_returns_history_for_old_store(self) -> None:
+        with temp_directory() as directory:
+            path = Path(directory) / "fps_results.json"
+            path.write_text(
+                json.dumps({"yolo26n": {"fps": 90.0, "device": "cpu"}}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(main, "FPS_RESULTS", path):
+                entries = main._fps_entries()
+            self.assertEqual(entries["yolo26n"]["fps"], 90.0)
+            self.assertEqual(len(entries["yolo26n"]["history"]), 1)
+            self.assertEqual(entries["yolo26n"]["history"][0]["fps"], 90.0)
+
+
+class PredictionRenderingTests(unittest.TestCase):
+    @staticmethod
+    def prediction(boxes, scores, classes, masks=None, shape=(30, 40)):
+        import numpy as np
+
+        return SimpleNamespace(
+            image_shape=shape,
+            boxes_xyxy=np.asarray(boxes, dtype=float),
+            scores=np.asarray(scores, dtype=float),
+            class_ids=None if classes is None else np.asarray(classes),
+            names={0: "tobacco", 2: "weed"},
+            masks=masks,
+        )
+
+    def test_detections_use_class_names_and_original_coordinates(self) -> None:
+        prediction = self.prediction(
+            [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]],
+            [0.9, 0.5],
+            [2, 0],
+        )
+        detections = jobs._annotation_payload(prediction)
+        self.assertEqual([item["label"] for item in detections], ["weed", "tobacco"])
+        self.assertEqual(detections[0]["box"], [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(detections[0]["score"], 0.9)
+
+    def test_annotated_png_with_masks_is_written(self) -> None:
+        from PIL import Image
+        import numpy as np
+
+        with temp_directory() as directory:
+            source = Path(directory) / "frame.png"
+            Image.new("RGB", (40, 30), (20, 30, 40)).save(source)
+            mask = np.zeros((30, 40), dtype=bool)
+            mask[5:20, 5:20] = True
+            prediction = self.prediction(
+                [[5.0, 5.0, 25.0, 20.0]], [0.8], [1], masks=np.asarray([mask])
+            )
+            detections = jobs._annotation_payload(prediction)
+            destination = Path(directory) / "annotated.png"
+            width, height = jobs._render_annotated(
+                source, prediction, detections, destination
+            )
+            self.assertEqual((width, height), (40, 30))
+            self.assertTrue(destination.is_file())
+            with Image.open(destination) as saved:
+                self.assertEqual(saved.size, (40, 30))
+                self.assertEqual(saved.mode, "RGB")
+
+    def test_annotated_image_is_resized_to_the_preview_limit(self) -> None:
+        from PIL import Image
+
+        with temp_directory() as directory:
+            source = Path(directory) / "large.png"
+            Image.new("RGB", (3200, 1600), (10, 10, 10)).save(source)
+            prediction = self.prediction([[1.0, 1.0, 10.0, 10.0]], [0.5], [0], shape=(1600, 3200))
+            detections = jobs._annotation_payload(prediction)
+            destination = Path(directory) / "large-annotated.png"
+            width, height = jobs._render_annotated(
+                source, prediction, detections, destination
+            )
+            self.assertEqual(width, jobs.PREDICTION_MAX_SIDE)
+            self.assertEqual(height, jobs.PREDICTION_MAX_SIDE // 2)
+
+
+class PredictDispatchTests(unittest.TestCase):
+    def test_predict_requires_an_image(self) -> None:
+        with self.assertRaises(ValueError):
+            jobs.run({"action": "predict", "model_id": "yolov8n", "config": {}}, None, None)
+
+    def test_prompt_models_are_rejected_before_loading(self) -> None:
+        with self.assertRaises(RuntimeError):
+            jobs.run(
+                {"action": "predict", "model_id": "sam3", "config": {"image": "frame.jpg"}},
+                None,
+                None,
+            )
 
 
 if __name__ == "__main__":
