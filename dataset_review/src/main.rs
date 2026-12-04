@@ -9,6 +9,7 @@ mod dataset;
 mod edits;
 mod export;
 mod folder_picker;
+mod i18n;
 mod results;
 mod theme;
 
@@ -18,6 +19,7 @@ use gpui::{
 };
 
 fn main() {
+    i18n::initialize();
     Application::new().run(|cx: &mut App| {
         // Use an explicit origin: on this machine GPUI 0.2 centers the window
         // using logical display coordinates, which pushes it past the right edge
@@ -29,7 +31,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(980.0), px(680.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Разметка табака — просмотр".into()),
+                    title: Some(i18n::window_title().into()),
                     ..Default::default()
                 }),
                 ..Default::default()

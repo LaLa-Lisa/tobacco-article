@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
 use crate::results::{InstanceBox, VisibleClasses};
 
 const EDITS_VERSION: u32 = 1;
@@ -99,20 +100,20 @@ impl EditStore {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
-            .ok_or_else(|| format!("У пути {} нет родительской папки", path.display()))?;
+            .ok_or_else(|| tr!("У пути {} нет родительской папки", "Path {} has no parent folder", path.display()))?;
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", parent.display()))?;
 
         let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("Не удалось сериализовать правки: {error}"))?;
+            .map_err(|error| tr!("Не удалось сериализовать правки: {error}", "Could not serialize the edits: {error}"))?;
         let temporary = path.with_extension("json.tmp");
         fs::write(&temporary, &bytes)
-            .map_err(|error| format!("Не удалось записать {}: {error}", temporary.display()))?;
+            .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", temporary.display()))?;
 
         if fs::rename(&temporary, path).is_err() {
             let _ = fs::remove_file(path);
             fs::rename(&temporary, path)
-                .map_err(|error| format!("Не удалось заменить {}: {error}", path.display()))?;
+                .map_err(|error| tr!("Не удалось заменить {}: {error}", "Could not replace {}: {error}", path.display()))?;
         }
         Ok(())
     }
@@ -182,10 +183,10 @@ pub fn write_mask(
     mask: &image::GrayImage,
 ) -> Result<(), String> {
     fs::create_dir_all(masks_dir)
-        .map_err(|error| format!("Не удалось создать {}: {error}", masks_dir.display()))?;
+        .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", masks_dir.display()))?;
     let path = masks_dir.join(file_name);
     mask.save(&path)
-        .map_err(|error| format!("Не удалось записать маску {}: {error}", path.display()))
+        .map_err(|error| tr!("Не удалось записать маску {}: {error}", "Could not write the mask {}: {error}", path.display()))
 }
 
 /// Delete generated overlays of an edit key so the next render rebuilds them.

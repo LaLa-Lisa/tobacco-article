@@ -32,6 +32,7 @@ use crate::dataset::{
 use crate::edits::{self, EditRecord, EditStore};
 use crate::export::{self, ExportInput, ExportRow};
 use crate::folder_picker;
+use crate::i18n::{self, Lang, t, tr};
 use crate::results::{
     self, InstanceBox, ResultMetadata, Sam3Worker, VisibleClasses, WorkerResponse,
 };
@@ -245,6 +246,8 @@ pub struct ReviewApp {
     /// Method picked in the page-1 toolbar; **Применить** writes it to every
     /// photograph. It is independent from the per-card dropdowns.
     global_variant: String,
+    /// Method applied by the toolbar, kept as an id so its label follows the
+    /// current interface language.
     applied_global: Option<(String, usize)>,
     scroll_handle: UniformListScrollHandle,
     scrollbar_drag: Option<ScrollbarDrag>,
@@ -267,6 +270,7 @@ pub struct ReviewApp {
     export_root: PathBuf,
     export: Option<ExportJob>,
     export_error: Option<String>,
+    language_error: Option<String>,
     input_focus: FocusHandle,
     active_input: Option<InputTarget>,
     new_method: Option<NewMethodDraft>,
@@ -358,6 +362,7 @@ impl ReviewApp {
             export_root: export::default_root(),
             export: None,
             export_error: None,
+            language_error: None,
             input_focus: cx.focus_handle(),
             active_input: None,
             new_method: None,
@@ -387,14 +392,21 @@ impl ReviewApp {
         }
         if id == "original" {
             return (
-                "Исходная маска".to_string(),
-                "Разметка исходного датасета без SAM 3".to_string(),
+                t("Исходная маска", "Original mask").to_string(),
+                t(
+                    "Разметка исходного датасета без SAM 3",
+                    "Original dataset annotation without SAM 3",
+                )
+                .to_string(),
             );
         }
         if let Some(variant) = dataset::VARIANTS.iter().find(|variant| variant.id == id) {
-            return (variant.title.to_string(), variant.hint.to_string());
+            return (variant.title().to_string(), variant.hint().to_string());
         }
-        (id.to_string(), "Способ больше не существует".to_string())
+        (
+            id.to_string(),
+            t("Способ больше не существует", "This method no longer exists").to_string(),
+        )
     }
 
     fn variant_usage(&self) -> Vec<(String, usize)> {
@@ -404,7 +416,11 @@ impl ReviewApp {
             .iter()
             .map(|method| (method.id.clone(), method.name.clone(), 0))
             .collect();
-        usage.push(("original".to_string(), "Исходная маска".to_string(), 0));
+        usage.push((
+            "original".to_string(),
+            t("Исходная маска", "Original mask").to_string(),
+            0,
+        ));
 
         for image in &self.images {
             let Some(entry) = self.store.entry(&image.name) else {
@@ -458,6 +474,16 @@ impl ReviewApp {
         }
         self.page = page;
         self.open_select = None;
+        cx.notify();
+    }
+
+    fn set_language(&mut self, lang: Lang, window: &mut Window, cx: &mut Context<Self>) {
+        if i18n::lang() == lang {
+            return;
+        }
+        i18n::set_lang(lang);
+        window.set_window_title(i18n::window_title());
+        self.language_error = i18n::remember(lang).err();
         cx.notify();
     }
 
@@ -533,8 +559,7 @@ impl ReviewApp {
             self.worker_error = None;
         }
 
-        let (label, _) = self.method_label(&variant_id);
-        self.applied_global = Some((label, updated));
+        self.applied_global = Some((variant_id, updated));
         self.open_select = None;
         cx.notify();
     }
@@ -632,7 +657,11 @@ impl ReviewApp {
 
         let Some(method) = self.methods.method(variant).cloned() else {
             let state = ResultState::Error {
-                message: "Способ больше не существует".to_string(),
+                message: t(
+                    "Способ больше не существует",
+                    "This method no longer exists",
+                )
+                .to_string(),
             };
             self.results.insert(key, state.clone());
             return state;
@@ -644,13 +673,14 @@ impl ReviewApp {
         }
         if self.inflight.contains(&key) || self.inflight.len() >= MAX_INFLIGHT {
             return ResultState::Loading {
-                message: "В очереди на SAM 3".to_string(),
+                message: t("В очереди на SAM 3", "Queued for SAM 3").to_string(),
             };
         }
         if !self.checkpoint_path.is_file() {
             let state = ResultState::Error {
-                message: format!(
+                message: tr!(
                     "Чекпоинт SAM 3 не найден: {}",
+                    "SAM 3 checkpoint not found: {}",
                     self.checkpoint_path.display()
                 ),
             };
@@ -666,7 +696,11 @@ impl ReviewApp {
         let payload = self.worker_payload(&method, image_name, &key, &output);
         let Some(worker) = self.worker.as_ref() else {
             let state = ResultState::Error {
-                message: "SAM 3 worker не запущен".to_string(),
+                message: t(
+                    "SAM 3 worker не запущен",
+                    "SAM 3 worker is not running",
+                )
+                .to_string(),
             };
             self.results.insert(key, state.clone());
             return state;
@@ -674,7 +708,11 @@ impl ReviewApp {
         let receiver = worker.request(payload);
         self.inflight.insert(key.clone());
         let state = ResultState::Loading {
-            message: format!("SAM 3: применяем «{}»", method.name),
+            message: tr!(
+                "SAM 3: применяем «{}»",
+                "SAM 3: applying “{}”",
+                method.name
+            ),
         };
         self.results.insert(key.clone(), state.clone());
 
@@ -691,7 +729,10 @@ impl ReviewApp {
     fn build_original_result(&self, image_name: &str, key: &str) -> ResultState {
         let Some(mask_path) = results::semantic_mask_path(&self.dataset_dir, image_name) else {
             return ResultState::Error {
-                message: format!("Нет исходной маски для {image_name}"),
+                message: tr!(
+                    "Нет исходной маски для {image_name}",
+                    "No original mask for {image_name}"
+                ),
             };
         };
         let image_path = self.dataset_dir.join(image_name);
@@ -826,17 +867,23 @@ impl ReviewApp {
                     }
                 } else {
                     ResultState::Error {
-                        message: "SAM 3 не записал файл результата".to_string(),
+                        message: t(
+                            "SAM 3 не записал файл результата",
+                            "SAM 3 did not write the result file",
+                        )
+                        .to_string(),
                     }
                 }
             }
             Ok(response) => ResultState::Error {
                 message: response
                     .error
-                    .unwrap_or_else(|| "SAM 3 вернул ошибку".to_string()),
+                    .unwrap_or_else(|| {
+                        t("SAM 3 вернул ошибку", "SAM 3 returned an error").to_string()
+                    }),
             },
             Err(_) => ResultState::Error {
-                message: "SAM 3 worker недоступен".to_string(),
+                message: t("SAM 3 worker недоступен", "SAM 3 worker is unavailable").to_string(),
             },
         };
         self.results.insert(key, state);
@@ -866,8 +913,9 @@ impl ReviewApp {
                 Ok(image) => image.to_rgb8(),
                 Err(error) => {
                     return ResultState::Error {
-                        message: format!(
+                        message: tr!(
                             "Не удалось открыть {}: {error}",
+                            "Could not open {}: {error}",
                             image_path.display()
                         ),
                     };
@@ -936,7 +984,10 @@ impl ReviewApp {
             } else if variant == "original" {
                 let Some(mask_path) = results::semantic_mask_path(&self.dataset_dir, &image_name)
                 else {
-                    self.edits_error = Some(format!("Нет исходной маски для {image_name}"));
+                    self.edits_error = Some(tr!(
+                        "Нет исходной маски для {image_name}",
+                        "No original mask for {image_name}"
+                    ));
                     cx.notify();
                     return;
                 };
@@ -956,8 +1007,11 @@ impl ReviewApp {
                 let boxes = match &result {
                     ResultState::Ready { boxes, .. } => boxes.clone(),
                     ResultState::Loading { .. } => {
-                        self.edits_error =
-                            Some("Дождитесь результата SAM 3, затем повторите.".to_string());
+                        self.edits_error = Some(t(
+                            "Дождитесь результата SAM 3, затем повторите.",
+                            "Wait for the SAM 3 result, then try again.",
+                        )
+                        .to_string());
                         cx.notify();
                         return;
                     }
@@ -975,8 +1029,9 @@ impl ReviewApp {
                         (results::binary_to_class(&mask, 1), boxes, false)
                     }
                     Err(error) => {
-                        self.edits_error = Some(format!(
-                            "{error}. Пересчитайте результат способа (кэш масок устарел)."
+                        self.edits_error = Some(tr!(
+                            "{error}. Пересчитайте результат способа (кэш масок устарел).",
+                            "{error}. Recompute the method result (the mask cache is stale)."
                         ));
                         cx.notify();
                         return;
@@ -988,15 +1043,19 @@ impl ReviewApp {
         let base = match image::open(&image_path) {
             Ok(image) => image.to_rgb8(),
             Err(error) => {
-                self.edits_error =
-                    Some(format!("Не удалось открыть {}: {error}", image_path.display()));
+                self.edits_error = Some(tr!(
+                    "Не удалось открыть {}: {error}",
+                    "Could not open {}: {error}",
+                    image_path.display()
+                ));
                 cx.notify();
                 return;
             }
         };
         if base.dimensions() != mask.dimensions() {
-            self.edits_error = Some(format!(
+            self.edits_error = Some(tr!(
                 "Маска {}x{} не совпадает с фотографией {}x{}",
+                "Mask {}x{} does not match the photograph {}x{}",
                 mask.width(),
                 mask.height(),
                 base.width(),
@@ -1114,9 +1173,11 @@ impl ReviewApp {
         if let Some(editor) = self.editor.as_mut() {
             editor.dirty = false;
             editor.started_from_edit = true;
-            editor.status = Some(format!(
+            editor.status = Some(tr!(
                 "Сохранено для способа «{}» · {}",
-                editor.method_name, editor.image_name
+                "Saved for method “{}” · {}",
+                editor.method_name,
+                editor.image_name
             ));
             editor.status_error = false;
         }
@@ -1322,9 +1383,9 @@ impl ReviewApp {
         );
         self.persist();
         self.bulk_status = Some(if clear {
-            format!("Отметки сняты: {updated} фото")
+            tr!("Отметки сняты: {updated} фото", "Verdicts cleared: {updated} photos")
         } else {
-            format!("Отмечено: {updated} фото")
+            tr!("Отмечено: {updated} фото", "Marked: {updated} photos")
         });
         cx.notify();
     }
@@ -1362,8 +1423,13 @@ impl ReviewApp {
             .collect();
         if items.is_empty() {
             self.export = None;
-            self.export_error =
-                Some("Нет фотографий с отметкой «пиздато» — сначала отметьте их.".to_string());
+            self.export_error = Some(
+                t(
+                    "Нет фотографий с отметкой «пиздато» — сначала отметьте их.",
+                    "No photographs are marked “good” — mark some first.",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1384,7 +1450,7 @@ impl ReviewApp {
             index: 0,
             rows: Vec::new(),
             errors: Vec::new(),
-            status: "Экспорт: готовим маски…".to_string(),
+            status: t("Экспорт: готовим маски…", "Export: preparing masks…").to_string(),
             finished: false,
             cancelled: false,
         });
@@ -1407,16 +1473,25 @@ impl ReviewApp {
             job.finished = true;
             match result {
                 Ok(_) => {
-                    job.status = format!(
+                    let result_label = if cancelled {
+                        t("Отменено", "Cancelled")
+                    } else {
+                        t("Готово", "Done")
+                    };
+                    job.status = tr!(
                         "{}: {}/{total} фото → {} (ошибок: {})",
-                        if cancelled { "Отменено" } else { "Готово" },
+                        "{}: {}/{total} photos → {} (errors: {})",
+                        result_label,
                         job.index,
                         tail_path(&dir, 3),
                         errors.len()
                     );
                 }
                 Err(error) => {
-                    job.status = format!("Не удалось записать манифест: {error}");
+                    job.status = tr!(
+                        "Не удалось записать манифест: {error}",
+                        "Could not write the manifest: {error}"
+                    );
                 }
             }
         }
@@ -1457,7 +1532,11 @@ impl ReviewApp {
                 // Writing masks and overlays is CPU work; yielding keeps the
                 // window responsive while a large export is running.
                 if let Some(job) = self.export.as_mut() {
-                    job.status = format!("Экспорт: {}/{total}…", job.index);
+                    job.status = tr!(
+                        "Экспорт: {}/{total}…",
+                        "Export: {}/{total}…",
+                        job.index
+                    );
                 }
                 cx.notify();
                 let timer = cx
@@ -1496,8 +1575,9 @@ impl ReviewApp {
                         results::semantic_mask_path(&self.dataset_dir, &item.image_name)
                     else {
                         if let Some(job) = self.export.as_mut() {
-                            job.errors.push(format!(
+                            job.errors.push(tr!(
                                 "{}: нет исходной маски weed",
+                                "{}: no original weed mask",
                                 item.image_name
                             ));
                             job.index += 1;
@@ -1536,8 +1616,7 @@ impl ReviewApp {
                                 .push(format!("{}: {error}", item.image_name)),
                         }
                         job.index += 1;
-                        job.status =
-                            format!("Экспорт: {}/{total}", job.index);
+                        job.status = tr!("Экспорт: {}/{total}", "Export: {}/{total}", job.index);
                     }
                     cx.notify();
                 }
@@ -1566,7 +1645,7 @@ impl ReviewApp {
             let Some(mask_path) =
                 results::semantic_mask_path(&self.dataset_dir, &item.image_name)
             else {
-                return ExportMaskOutcome::Failed("Нет исходной маски".to_string());
+                return ExportMaskOutcome::Failed(t("Нет исходной маски", "No original mask").to_string());
             };
             return match results::read_class_mask(&mask_path) {
                 Ok(mask) => ExportMaskOutcome::Ready(results::class_binary(&mask, 1), false),
@@ -2128,17 +2207,21 @@ impl ReviewApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child("Разметка табака"),
+                            .child(t("Разметка табака", "Tobacco annotation")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
-                            .child(format!("{dataset_label} · {total} фото")),
+                            .child(tr!(
+                                "{dataset_label} · {total} фото",
+                                "{dataset_label} · {total} photos"
+                            )),
                     ),
             )
             .child(div().w(px(1.0)).h(px(30.0)).bg(rgb(theme::BORDER_SOFT)))
             .child(self.render_tabs(cx))
+            .child(self.render_language_switch(cx))
             .child(div().flex_1())
             .child(
                 div()
@@ -2153,7 +2236,7 @@ impl ReviewApp {
                             .justify_between()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
-                            .child("Проверено")
+                            .child(t("Проверено", "Reviewed"))
                             .child(
                                 div()
                                     .text_color(rgb(theme::TEXT_SOFT))
@@ -2197,8 +2280,56 @@ impl ReviewApp {
             .bg(rgb(theme::BG_DEEP))
             .border_1()
             .border_color(rgb(theme::BORDER_SOFT))
-            .child(self.tab("Проверка", Page::Review, cx))
-            .child(self.tab("Условия", Page::Conditions, cx))
+            .child(self.tab(t("Проверка", "Review"), Page::Review, cx))
+            .child(self.tab(t("Условия", "Conditions"), Page::Conditions, cx))
+    }
+
+    fn render_language_switch(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let current = i18n::lang();
+        let mut group = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(8.0))
+            .bg(rgb(theme::BG_DEEP))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT));
+
+        for lang in Lang::ALL {
+            let active = lang == current;
+            group = group.child(
+                div()
+                    .id(ElementId::Name(format!("language-{}", lang.id()).into()))
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgb(theme::SURFACE_RAISED)))
+                    .hover(|this| this.bg(rgb(theme::SURFACE_HOVER)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_language(lang, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active {
+                                theme::TEXT
+                            } else {
+                                theme::MUTED
+                            }))
+                            .child(lang.label()),
+                    ),
+            );
+        }
+
+        group
     }
 
     fn tab(&self, label: &'static str, page: Page, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -2328,8 +2459,18 @@ impl ReviewApp {
         let (title, hint) = self.method_label(&self.global_variant);
         let applied = self.applied_global.as_ref();
         let status = match applied {
-            Some((label, count)) => format!("Применено: {label} · {count} фото"),
-            None => "Выберите метод и примените его ко всем фотографиям".to_string(),
+            Some((variant_id, count)) => {
+                let (label, _) = self.method_label(variant_id);
+                tr!(
+                    "Применено: {label} · {count} фото",
+                    "Applied: {label} · {count} photos"
+                )
+            }
+            None => t(
+                "Выберите метод и примените его ко всем фотографиям",
+                "Choose a method and apply it to every photo",
+            )
+            .to_string(),
         };
         let status_color = if applied.is_some() {
             theme::ACCENT
@@ -2350,7 +2491,7 @@ impl ReviewApp {
 
         if show_classes {
             second_row = second_row
-                .child(section_label("МАСКА"))
+                .child(section_label(t("МАСКА", "MASK")))
                 .child(class_checkbox(
                     "weed",
                     "weed",
@@ -2362,7 +2503,7 @@ impl ReviewApp {
                 ))
                 .child(class_checkbox(
                     "tabacco",
-                    "tabacco",
+                    t("tabacco", "tobacco"),
                     self.show_tobacco,
                     theme::HIGHLIGHT,
                     theme::ACCENT_DARK,
@@ -2374,7 +2515,10 @@ impl ReviewApp {
                 div()
                     .text_xs()
                     .text_color(rgb(theme::FAINT))
-                    .child("Классы маски доступны, когда для всех фото выбрана «Исходная маска»"),
+                    .child(t(
+                        "Классы маски доступны, когда для всех фото выбрана «Исходная маска»",
+                        "Mask classes are available when “Original mask” is selected for all photos",
+                    )),
             );
         }
 
@@ -2422,9 +2566,9 @@ impl ReviewApp {
                                 theme::GOOD
                             }))
                             .child(if all_good {
-                                "Снять все отметки"
+                                t("Снять все отметки", "Clear all verdicts")
                             } else {
-                                "Отметить все «пиздато»"
+                                t("Отметить все «пиздато»", "Mark all as “good”")
                             }),
                     ),
             );
@@ -2450,12 +2594,18 @@ impl ReviewApp {
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
-                            .child(section_label("СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ"))
+                            .child(section_label(t(
+                                "СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ",
+                                "METHOD FOR ALL PHOTOS",
+                            )))
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::FAINT))
-                                    .child("Применяется ко всему фиду сразу"),
+                                    .child(t(
+                                        "Применяется ко всему фиду сразу",
+                                        "Applies to the whole feed at once",
+                                    )),
                             ),
                     )
                     .child(
@@ -2513,7 +2663,7 @@ impl ReviewApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::BG_DEEP))
-                                    .child("Применить"),
+                                    .child(t("Применить", "Apply")),
                             ),
                     )
                     .child(div().flex_1())
@@ -2553,9 +2703,13 @@ impl ReviewApp {
         let status = if let Some(job) = job {
             job.status.clone()
         } else if let Some(error) = self.export_error.as_ref() {
-            format!("Ошибка: {error}")
+            tr!("Ошибка: {error}", "Error: {error}")
         } else {
-            "Выгружаются только фото с отметкой «пиздато»".to_string()
+            t(
+                "Выгружаются только фото с отметкой «пиздато»",
+                "Only photos marked “good” are exported",
+            )
+            .to_string()
         };
         let status_color = if self.export_error.is_some() {
             theme::BAD
@@ -2583,7 +2737,7 @@ impl ReviewApp {
             .items_center()
             .gap(px(10.0))
             .mt(px(8.0))
-            .child(section_label("ВЫГРУЗКА"))
+            .child(section_label(t("ВЫГРУЗКА", "EXPORT")))
             .child(
                 div()
                     .flex_1()
@@ -2591,7 +2745,11 @@ impl ReviewApp {
                     .truncate()
                     .text_xs()
                     .text_color(rgb(theme::TEXT_SOFT))
-                    .child(format!("Куда: {}", self.export_root.display())),
+                    .child(tr!(
+                        "Куда: {}",
+                        "Destination: {}",
+                        self.export_root.display()
+                    )),
             )
             .child(
                 div()
@@ -2615,7 +2773,7 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::TEXT_SOFT))
-                            .child("Выбрать…"),
+                            .child(t("Выбрать…", "Choose…")),
                     ),
             );
 
@@ -2669,7 +2827,7 @@ impl ReviewApp {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::BAD))
-                            .child("Отмена"),
+                            .child(t("Отмена", "Cancel")),
                     ),
             );
         } else {
@@ -2694,7 +2852,7 @@ impl ReviewApp {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::ACCENT))
-                            .child("Выгрузить датасет"),
+                            .child(t("Выгрузить датасет", "Export dataset")),
                     ),
             );
         }
@@ -2809,7 +2967,10 @@ impl ReviewApp {
                     .text_lg()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT))
-                    .child("Не удалось загрузить фотографии"),
+                    .child(t(
+                        "Не удалось загрузить фотографии",
+                        "Could not load the photographs",
+                    )),
             )
             .child(
                 div()
@@ -2822,7 +2983,10 @@ impl ReviewApp {
                     .mt(px(6.0))
                     .text_sm()
                     .text_color(rgb(theme::MUTED))
-                    .child("Укажите папку с изображениями одним из способов:"),
+                    .child(t(
+                        "Укажите папку с изображениями одним из способов:",
+                        "Point the app at an image folder in one of these ways:",
+                    )),
             )
             .child(
                 div()
@@ -2845,23 +3009,39 @@ impl ReviewApp {
     }
 
     fn render_footer(&self) -> gpui::Div {
-        let status = match (&self.save_error, &self.methods_error, &self.edits_error) {
-            (Some(error), _, _) => div()
+        let status = match (
+            &self.save_error,
+            &self.methods_error,
+            &self.edits_error,
+            &self.language_error,
+        ) {
+            (Some(error), _, _, _) => div()
                 .text_color(rgb(theme::BAD))
-                .child(format!("Ошибка проверок: {error}"))
+                .child(tr!(
+                    "Ошибка проверок: {error}",
+                    "Review state error: {error}"
+                ))
                 .into_any_element(),
-            (None, Some(error), _) => div()
+            (None, Some(error), _, _) => div()
                 .text_color(rgb(theme::BAD))
-                .child(format!("Ошибка способов: {error}"))
+                .child(tr!("Ошибка способов: {error}", "Methods error: {error}"))
                 .into_any_element(),
-            (None, None, Some(error)) => div()
+            (None, None, Some(error), _) => div()
                 .text_color(rgb(theme::BAD))
-                .child(format!("Ошибка правок: {error}"))
+                .child(tr!("Ошибка правок: {error}", "Edits error: {error}"))
                 .into_any_element(),
-            (None, None, None) => div()
+            (None, None, None, Some(error)) => div()
+                .text_color(rgb(theme::BAD))
+                .child(tr!(
+                    "Ошибка языка: {error}",
+                    "Language error: {error}"
+                ))
+                .into_any_element(),
+            (None, None, None, None) => div()
                 .text_color(rgb(theme::FAINT))
-                .child(format!(
+                .child(tr!(
                     "Автосохранение · {} · {} · {}",
+                    "Autosave · {} · {} · {}",
                     short_path(&self.state_path),
                     short_path(&self.methods_path),
                     short_path(&self.edits_path)
@@ -2869,15 +3049,27 @@ impl ReviewApp {
                 .into_any_element(),
         };
         let (worker_text, worker_color) = if self.worker_error.is_some() {
-            ("SAM 3: ошибка запуска".to_string(), theme::BAD)
+            (
+                t("SAM 3: ошибка запуска", "SAM 3: failed to start").to_string(),
+                theme::BAD,
+            )
         } else if let Some(worker) = self.worker.as_ref() {
             if worker.is_alive() {
-                ("SAM 3: процесс запущен".to_string(), theme::GOOD)
+                (
+                    t("SAM 3: процесс запущен", "SAM 3: process running").to_string(),
+                    theme::GOOD,
+                )
             } else {
-                ("SAM 3: процесс остановлен".to_string(), theme::BAD)
+                (
+                    t("SAM 3: процесс остановлен", "SAM 3: process stopped").to_string(),
+                    theme::BAD,
+                )
             }
         } else {
-            ("SAM 3: ожидает метода".to_string(), theme::FAINT)
+            (
+                t("SAM 3: ожидает метода", "SAM 3: waiting for a method").to_string(),
+                theme::FAINT,
+            )
         };
 
         div()
@@ -2898,7 +3090,7 @@ impl ReviewApp {
                     .min_w_0()
                     .truncate()
                     .text_color(rgb(theme::FAINT))
-                    .child(format!("Датасет: {}", self.dataset_dir.display())),
+                    .child(tr!("Датасет: {}", "Dataset: {}", self.dataset_dir.display())),
             )
             .child(
                 div()
@@ -2928,12 +3120,23 @@ impl ReviewApp {
         let allow_weed = editor.method_id == "original";
 
         let mut specs = vec![
-            (EditTool::Tobacco, "Кисть: табак", theme::HIGHLIGHT),
-            (EditTool::Erase, "Ластик", theme::TEXT_SOFT),
-            (EditTool::Boxes, "Боксы", theme::ACCENT),
+            (
+                EditTool::Tobacco,
+                t("Кисть: табак", "Brush: tobacco"),
+                theme::HIGHLIGHT,
+            ),
+            (EditTool::Erase, t("Ластик", "Eraser"), theme::TEXT_SOFT),
+            (EditTool::Boxes, t("Боксы", "Boxes"), theme::ACCENT),
         ];
         if allow_weed {
-            specs.insert(1, (EditTool::Weed, "Кисть: weed", theme::WEED));
+            specs.insert(
+                1,
+                (
+                    EditTool::Weed,
+                    t("Кисть: weed", "Brush: weed"),
+                    theme::WEED,
+                ),
+            );
         }
 
         let mut tools = div().flex().flex_col().gap(px(5.0));
@@ -2969,7 +3172,7 @@ impl ReviewApp {
                     .text_center()
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
-                    .child(format!("Кисть: {:.0} px", brush_radius)),
+                    .child(tr!("Кисть: {:.0} px", "Brush: {:.0} px", brush_radius)),
             )
             .child(
                 div()
@@ -3057,11 +3260,11 @@ impl ReviewApp {
         let has_status = status.is_some();
         let status_text = status.unwrap_or_else(|| {
             if dirty {
-                "Есть несохранённые изменения".to_string()
+                t("Есть несохранённые изменения", "Unsaved changes").to_string()
             } else if started_from_edit {
-                "Сохранённая правка загружена".to_string()
+                t("Сохранённая правка загружена", "Saved edit loaded").to_string()
             } else {
-                "Метод не изменялся".to_string()
+                t("Метод не изменялся", "Method output unchanged").to_string()
             }
         });
         let status_color = if has_status {
@@ -3089,7 +3292,7 @@ impl ReviewApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(section_label("ИНСТРУМЕНТ"))
+                    .child(section_label(t("ИНСТРУМЕНТ", "TOOL")))
                     .child(tools)
                     .child(brush_row)
                     .child(
@@ -3097,7 +3300,10 @@ impl ReviewApp {
                             .mt(px(4.0))
                             .text_xs()
                             .text_color(rgb(theme::FAINT))
-                            .child("В режиме «Боксы» тяните внутри — двигать, за угол — менять размер, по пустому месту — новый бокс."),
+                            .child(t(
+                                "В режиме «Боксы» тяните внутри — двигать, за угол — менять размер, по пустому месту — новый бокс.",
+                                "In “Boxes” mode drag inside to move, drag a corner to resize, and drag empty space to create a box.",
+                            )),
                     ),
             )
             .child(
@@ -3117,7 +3323,7 @@ impl ReviewApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(section_label("БОКСЫ"))
+                            .child(section_label(t("БОКСЫ", "BOXES")))
                             .child(
                                 div()
                                     .text_xs()
@@ -3129,7 +3335,7 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::FAINT))
-                            .child("Боксов нет.")
+                            .child(t("Боксов нет.", "No boxes."))
                             .into_any_element()
                     } else {
                         div()
@@ -3171,7 +3377,7 @@ impl ReviewApp {
                         div()
                             .text_sm()
                             .text_color(rgb(theme::TEXT_SOFT))
-                            .child("← К фиду"),
+                            .child(t("← К фиду", "← Back to feed")),
                     ),
             )
             .child(
@@ -3184,20 +3390,34 @@ impl ReviewApp {
                             .text_base()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child(format!("Редактирование маски · {image_name}")),
+                            .child(tr!(
+                                "Редактирование маски · {image_name}",
+                                "Edit mask · {image_name}"
+                            )),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
                             .child(format!(
-                                "Активный способ: {method_name} · {}{}",
+                                "{}{}{}",
+                                tr!(
+                                    "Активный способ: {method_name} · ",
+                                    "Active method: {method_name} · "
+                                ),
                                 if allow_weed {
-                                    "классы: табак оранжевый, weed синий"
+                                    t(
+                                        "классы: табак оранжевый, weed синий",
+                                        "classes: tobacco orange, weed blue",
+                                    )
                                 } else {
-                                    "класс: табак оранжевый"
+                                    t("класс: табак оранжевый", "class: tobacco orange")
                                 },
-                                if dirty { " · есть изменения" } else { "" }
+                                if dirty {
+                                    t(" · есть изменения", " · unsaved changes")
+                                } else {
+                                    ""
+                                }
                             )),
                     ),
             )
@@ -3215,7 +3435,7 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::BAD))
-                            .child("Удалить правку"),
+                            .child(t("Удалить правку", "Delete edit")),
                     )
                     .into_any_element()
             } else {
@@ -3236,7 +3456,7 @@ impl ReviewApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::BG_DEEP))
-                            .child("Сохранить"),
+                            .child(t("Сохранить", "Save")),
                     ),
             );
 
@@ -3350,7 +3570,10 @@ impl ReviewApp {
                     .top(px(12.0))
                     .text_xs()
                     .text_color(rgb(theme::BAD))
-                    .child("Не удалось построить предпросмотр маски"),
+                    .child(t(
+                        "Не удалось построить предпросмотр маски",
+                        "Could not build the mask preview",
+                    )),
             );
         }
 
@@ -3410,10 +3633,19 @@ impl ReviewApp {
                 .text_xs()
                 .text_color(rgb(theme::TEXT_SOFT))
                 .child(match tool {
-                    EditTool::Boxes => "Тяните бокс, угол или пустое место",
-                    EditTool::Erase => "Проведите мышью, чтобы стереть маску",
-                    EditTool::Weed => "Проведите мышью, чтобы добавить weed",
-                    EditTool::Tobacco => "Проведите мышью, чтобы добавить табак",
+                    EditTool::Boxes => t(
+                        "Тяните бокс, угол или пустое место",
+                        "Drag a box, a corner or empty space",
+                    ),
+                    EditTool::Erase => {
+                        t("Проведите мышью, чтобы стереть маску", "Drag to erase the mask")
+                    }
+                    EditTool::Weed => {
+                        t("Проведите мышью, чтобы добавить weed", "Drag to paint weed")
+                    }
+                    EditTool::Tobacco => {
+                        t("Проведите мышью, чтобы добавить табак", "Drag to paint tobacco")
+                    }
                 }),
         );
 
@@ -3493,25 +3725,31 @@ impl ReviewApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(theme::ACCENT))
-                                                .child("ВТОРОЙ ЭКРАН"),
+                                                .child(t("ВТОРОЙ ЭКРАН", "SECOND SCREEN")),
                                         )
                                         .child(
                                             div()
                                                 .text_2xl()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT))
-                                                .child("Способы детекции табака"),
+                                                .child(t(
+                                                    "Способы детекции табака",
+                                                    "Tobacco detection methods",
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .text_sm()
                                                 .text_color(rgb(theme::MUTED))
-                                                .child(
+                                                .child(t(
                                                     "Список способов, которыми выделяется табак. \
                                                      Промпт задаёт текст для SAM 3, reference box \
                                                      использует ваши изображения и нарисованные \
                                                      боксы-образцы.",
-                                                ),
+                                                    "Methods that highlight tobacco. A prompt supplies \
+                                                     text for SAM 3, and a reference box uses your images \
+                                                     and drawn sample boxes.",
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -3548,7 +3786,7 @@ impl ReviewApp {
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::BG_DEEP))
-                                                .child("Добавить способ"),
+                                                .child(t("Добавить способ", "Add method")),
                                         ),
                                 ),
                         )
@@ -3579,9 +3817,9 @@ impl ReviewApp {
                                             theme::BAD
                                         }))
                                         .child(if conditions.available {
-                                            "config.json найден"
+                                            t("config.json найден", "config.json found")
                                         } else {
-                                            "config.json не найден"
+                                            t("config.json не найден", "config.json not found")
                                         }),
                                 )
                                 .child(
@@ -3593,8 +3831,9 @@ impl ReviewApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(theme::TEXT_SOFT))
-                                                .child(format!(
+                                                .child(tr!(
                                                     "Текущий прогон: {prompt_mode} · уверенность {} · {} px",
+                                                    "Current run: {prompt_mode} · confidence {} · {} px",
                                                     conditions
                                                         .confidence
                                                         .map(|value| format!("{value:.2}"))
@@ -3609,8 +3848,9 @@ impl ReviewApp {
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(theme::FAINT))
-                                                .child(format!(
+                                                .child(tr!(
                                                     "Сорняк: {} · чекпоинт: {}",
+                                                    "Weed: {} · checkpoint: {}",
                                                     conditions
                                                         .weed_prompt
                                                         .clone()
@@ -3675,16 +3915,21 @@ impl ReviewApp {
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme::TEXT))
-                                                .child("Добавить ещё один способ"),
+                                                .child(t(
+                                                    "Добавить ещё один способ",
+                                                    "Add another method",
+                                                )),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(rgb(theme::MUTED))
-                                                .child(
+                                                .child(t(
                                                     "Новый текстовый промпт или reference box \
                                                      с ручной разметкой боксов.",
-                                                ),
+                                                    "A new text prompt or a reference box with \
+                                                     hand-drawn boxes.",
+                                                )),
                                         ),
                                 ),
                         )
@@ -3703,29 +3948,32 @@ impl ReviewApp {
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(rgb(theme::TEXT))
-                                        .child("Сводка проверки"),
+                                        .child(t("Сводка проверки", "Review summary")),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .gap(px(12.0))
                                         .child(stat_card(
-                                            "Проверено",
+                                            t("Проверено", "Reviewed"),
                                             counts.reviewed,
                                             theme::TEXT,
-                                            "из всех фотографий",
+                                            t(
+                                                "из всех фотографий",
+                                                "out of all photographs",
+                                            ),
                                         ))
                                         .child(stat_card(
-                                            "Пиздато",
+                                            t("Пиздато", "Good"),
                                             counts.good,
                                             theme::GOOD,
-                                            "выделение удачное",
+                                            t("выделение удачное", "the segmentation is good"),
                                         ))
                                         .child(stat_card(
-                                            "Хуево",
+                                            t("Хуево", "Bad"),
                                             counts.bad,
                                             theme::BAD,
-                                            "выделение неудачное",
+                                            t("выделение неудачное", "the segmentation is bad"),
                                         )),
                                 )
                                 .child(
@@ -3762,10 +4010,10 @@ impl ReviewApp {
                 .flex_wrap()
                 .gap(px(6.0))
                 .child(chip("SAM 3"))
-                .child(chip(format!(
-                    "промпт «{}»",
-                    method.prompt.as_deref().unwrap_or("tobacco plant")
-                )))
+                .child(chip(tr!("промпт «{}»", "prompt “{}”", method
+                    .prompt
+                    .as_deref()
+                    .unwrap_or("tobacco plant"))))
                 .into_any_element(),
             MethodKind::ReferenceBox => {
                 if method.samples.is_empty() {
@@ -3773,12 +4021,18 @@ impl ReviewApp {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(chip("Изображения не выбраны"))
+                        .child(chip(t(
+                            "Изображения не выбраны",
+                            "No images selected",
+                        )))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
-                                .child("Настройте способ, чтобы добавить боксы-образцы."),
+                                .child(t(
+                                    "Настройте способ, чтобы добавить боксы-образцы.",
+                                    "Configure the method to add sample boxes.",
+                                )),
                         )
                         .into_any_element()
                 } else {
@@ -3802,13 +4056,27 @@ impl ReviewApp {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::TEXT_SOFT))
-                                        .child(format!("{} изображ.", method.samples.len())),
+                                        .child(format!(
+                                            "{} {}",
+                                            method.samples.len(),
+                                            i18n::plural(
+                                                method.samples.len(),
+                                                "изображ.",
+                                                "изображ.",
+                                                "изображ.",
+                                                "image",
+                                                "images"
+                                            )
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(rgb(theme::MUTED))
-                                        .child(format!("{boxes} с боксом")),
+                                        .child(tr!(
+                                            "{boxes} с боксом",
+                                            "{boxes} with a box"
+                                        )),
                                 ),
                         )
                         .into_any_element()
@@ -3838,7 +4106,7 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::ACCENT))
-                            .child("Настроить"),
+                            .child(t("Настроить", "Configure")),
                     ),
             );
         }
@@ -3854,7 +4122,7 @@ impl ReviewApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.remove_method(&remove_id, cx)
                 }))
-                .child(div().text_xs().text_color(rgb(theme::BAD)).child("Удалить")),
+                .child(div().text_xs().text_color(rgb(theme::BAD)).child(t("Удалить", "Delete"))),
         );
 
         div()
@@ -3983,7 +4251,7 @@ impl ReviewApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(theme::TEXT_SOFT))
-                                    .child("← К способам"),
+                                    .child(t("← К способам", "← Back to methods")),
                             ),
                     )
                     .child(
@@ -3998,10 +4266,12 @@ impl ReviewApp {
                                     .text_color(rgb(theme::TEXT))
                                     .child(format!("Reference box · {method_name}")),
                             )
-                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(
+                            .child(div().text_xs().text_color(rgb(theme::MUTED)).child(t(
                                 "Выберите одну или несколько картинок и нарисуйте \
-                                         бокс-образец табака на каждой.",
-                            )),
+                                 бокс-образец табака на каждой.",
+                                "Select one or more images and draw a tobacco \
+                                 sample box on each.",
+                            ))),
                     )
                     .child(div().flex_1())
                     .child(
@@ -4022,7 +4292,7 @@ impl ReviewApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::ACCENT))
-                                    .child("+ Добавить изображения"),
+                                    .child(t("+ Добавить изображения", "+ Add images")),
                             ),
                     )
                     .child(
@@ -4039,7 +4309,7 @@ impl ReviewApp {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.close_reference_editor(cx)
                             }))
-                            .child(div().text_xs().text_color(rgb(theme::TEXT)).child("Готово")),
+                            .child(div().text_xs().text_color(rgb(theme::TEXT)).child(t("Готово", "Done"))),
                     ),
             )
             .child(
@@ -4110,9 +4380,9 @@ impl ReviewApp {
                                         theme::MUTED
                                     }))
                                     .child(if sample.box_xywh.is_some() {
-                                        "бокс задан"
+                                        t("бокс задан", "box set")
                                     } else {
-                                        "бокс не нарисован"
+                                        t("бокс не нарисован", "no box drawn")
                                     }),
                             ),
                     )
@@ -4162,16 +4432,17 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
-                            .child(format!("Изображения · {}", editor.samples.len())),
+                            .child(tr!("Изображения · {}", "Images · {}", editor.samples.len())),
                     )
-                    .child(div().text_xs().text_color(rgb(theme::FAINT)).child(format!(
-                                "{} с боксом",
-                                editor
-                                    .samples
-                                    .iter()
-                                    .filter(|sample| sample.box_xywh.is_some())
-                                    .count()
-                            ))),
+                    .child(div().text_xs().text_color(rgb(theme::FAINT)).child(tr!(
+                        "{} с боксом",
+                        "{} with a box",
+                        editor
+                            .samples
+                            .iter()
+                            .filter(|sample| sample.box_xywh.is_some())
+                            .count()
+                    ))),
             )
             .child(if editor.samples.is_empty() {
                 div()
@@ -4182,7 +4453,10 @@ impl ReviewApp {
                     .justify_center()
                     .text_sm()
                     .text_color(rgb(theme::MUTED))
-                    .child("Добавьте изображения, чтобы нарисовать бокс.")
+                    .child(t(
+                        "Добавьте изображения, чтобы нарисовать бокс.",
+                        "Add images to draw a box.",
+                    ))
                     .into_any_element()
             } else {
                 div()
@@ -4220,7 +4494,7 @@ impl ReviewApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::TEXT))
-                                    .child("Выбрать изображения"),
+                                    .child(t("Выбрать изображения", "Select images")),
                             ),
                     ),
             )
@@ -4282,7 +4556,7 @@ impl ReviewApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::TEXT_SOFT))
-                                    .child("Выбор изображений"),
+                                    .child(t("Выбор изображений", "Select images")),
                             )
                             .child(
                                 div()
@@ -4295,14 +4569,14 @@ impl ReviewApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.close_picker(window, cx)
                                     }))
-                                    .child("Отмена"),
+                                    .child(t("Отмена", "Cancel")),
                             ),
                     )
                     .child(self.text_field(
                         InputTarget::PickerSearch,
-                        "Поиск",
+                        t("Поиск", "Search"),
                         &editor.picker_query,
-                        "часть имени файла",
+                        t("часть имени файла", "part of the file name"),
                         cx,
                     )),
             )
@@ -4325,7 +4599,10 @@ impl ReviewApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
-                            .child(format!("Найдено {count} · выбрано {selected_count}")),
+                            .child(tr!(
+                                "Найдено {count} · выбрано {selected_count}",
+                                "Found {count} · selected {selected_count}"
+                            )),
                     )
                     .child(
                         div()
@@ -4352,7 +4629,10 @@ impl ReviewApp {
                                     } else {
                                         theme::MUTED
                                     }))
-                                    .child(format!("Добавить ({selected_count})")),
+                                    .child(tr!(
+                                        "Добавить ({selected_count})",
+                                        "Add ({selected_count})"
+                                    )),
                             ),
                     ),
             )
@@ -4389,7 +4669,10 @@ impl ReviewApp {
                     div()
                         .text_sm()
                         .text_color(rgb(theme::MUTED))
-                        .child("Выберите изображения слева, затем нарисуйте бокс."),
+                        .child(t(
+                            "Выберите изображения слева, затем нарисуйте бокс.",
+                            "Select images on the left, then draw a box.",
+                        )),
                 );
         };
 
@@ -4486,9 +4769,15 @@ impl ReviewApp {
                 .text_xs()
                 .text_color(rgb(theme::TEXT_SOFT))
                 .child(if sample.box_xywh.is_some() {
-                    "Проведите мышью, чтобы заменить бокс"
+                    t(
+                        "Проведите мышью, чтобы заменить бокс",
+                        "Drag to replace the box",
+                    )
                 } else {
-                    "Проведите мышью по табаку, чтобы нарисовать бокс"
+                    t(
+                        "Проведите мышью по табаку, чтобы нарисовать бокс",
+                        "Drag over the tobacco to draw a box",
+                    )
                 }),
         );
 
@@ -4525,14 +4814,17 @@ impl ReviewApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::MUTED))
-                                    .child("Очистить бокс"),
+                                    .child(t("Очистить бокс", "Clear box")),
                             ),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::FAINT))
-                            .child("Изменения сохраняются сразу"),
+                            .child(t(
+                                "Изменения сохраняются сразу",
+                                "Changes are saved immediately",
+                            )),
                     ),
             )
     }
@@ -4577,14 +4869,14 @@ impl ReviewApp {
                 .gap(px(9.0))
                 .child(self.text_field(
                     InputTarget::NewMethodName,
-                    "Название",
+                    t("Название", "Name"),
                     &draft.name,
-                    "например, tobacco",
+                    t("например, tobacco", "e.g. tobacco"),
                     cx,
                 ))
                 .child(self.text_field(
                     InputTarget::NewMethodPrompt,
-                    "Промпт для SAM 3",
+                    t("Промпт для SAM 3", "Prompt for SAM 3"),
                     &draft.prompt,
                     "tobacco / leaf / plant",
                     cx,
@@ -4598,7 +4890,7 @@ impl ReviewApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::FAINT))
-                                .child("Быстрый выбор"),
+                                .child(t("Быстрый выбор", "Quick pick")),
                         )
                         .child(presets),
                 )
@@ -4610,9 +4902,9 @@ impl ReviewApp {
                 .gap(px(9.0))
                 .child(self.text_field(
                     InputTarget::NewMethodName,
-                    "Название",
+                    t("Название", "Name"),
                     &draft.name,
-                    "например, Reference box",
+                    t("например, Reference box", "e.g. Reference box"),
                     cx,
                 ))
                 .child(
@@ -4624,10 +4916,12 @@ impl ReviewApp {
                         .border_color(rgb(theme::BORDER_SOFT))
                         .text_xs()
                         .text_color(rgb(theme::MUTED))
-                        .child(
+                        .child(t(
                             "После создания откроется выбор изображений: отметьте одну или \
                              несколько картинок и проведите мышью бокс-образец на каждой.",
-                        ),
+                            "After creation the image picker opens: select one or more \
+                             images and drag a sample box on each.",
+                        )),
                 )
                 .into_any_element()
         };
@@ -4653,13 +4947,16 @@ impl ReviewApp {
                             .text_lg()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT))
-                            .child("Новый способ детекции"),
+                            .child(t("Новый способ детекции", "New detection method")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(theme::MUTED))
-                            .child("Выберите тип и задайте название."),
+                            .child(t(
+                                "Выберите тип и задайте название.",
+                                "Choose a type and give it a name.",
+                            )),
                     ),
             )
             .child(
@@ -4695,7 +4992,7 @@ impl ReviewApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT))
-                                    .child("Текстовый промпт"),
+                                    .child(t("Текстовый промпт", "Text prompt")),
                             )
                             .child(
                                 div()
@@ -4739,7 +5036,7 @@ impl ReviewApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(theme::MUTED))
-                                    .child("свои изображения и боксы"),
+                                    .child(t("свои изображения и боксы", "your own images and boxes")),
                             ),
                     ),
             )
@@ -4767,7 +5064,7 @@ impl ReviewApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(theme::MUTED))
-                                    .child("Отмена"),
+                                    .child(t("Отмена", "Cancel")),
                             ),
                     )
                     .child(
@@ -4789,7 +5086,7 @@ impl ReviewApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::BG_DEEP))
-                                    .child("Добавить"),
+                                    .child(t("Добавить", "Add")),
                             ),
                     ),
             );
@@ -4974,7 +5271,10 @@ impl ReviewApp {
                     self.store.variant_for(&item.name, &self.default_variant),
                 )
             }
-            SelectTarget::Global => ("Все фотографии".to_string(), self.global_variant.clone()),
+            SelectTarget::Global => (
+                t("Все фотографии", "All photographs").to_string(),
+                self.global_variant.clone(),
+            ),
         };
         let target = open.target;
 
@@ -4987,8 +5287,12 @@ impl ReviewApp {
             .collect();
         choices.push((
             "original".to_string(),
-            "Исходная маска".to_string(),
-            "Разметка исходного датасета без SAM 3".to_string(),
+            t("Исходная маска", "Original mask").to_string(),
+            t(
+                "Разметка исходного датасета без SAM 3",
+                "Original dataset annotation without SAM 3",
+            )
+            .to_string(),
         ));
 
         for (id, title, hint) in choices {
@@ -5051,15 +5355,15 @@ impl ReviewApp {
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::ACCENT))
-                                .child("выбрано"),
+                                .child(t("выбрано", "selected")),
                         )
                     }),
             );
         }
 
         let caption = match target {
-            SelectTarget::Row(_) => "СПОСОБ ДЕТЕКЦИИ",
-            SelectTarget::Global => "СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ",
+            SelectTarget::Row(_) => t("СПОСОБ ДЕТЕКЦИИ", "DETECTION METHOD"),
+            SelectTarget::Global => t("СПОСОБ ДЛЯ ВСЕХ ФОТОГРАФИЙ", "METHOD FOR ALL PHOTOS"),
         };
         let mut panel = div()
             .w(px(390.0))
@@ -5117,14 +5421,14 @@ impl ReviewApp {
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::BG_DEEP))
-                                .child("Применить ко всем"),
+                                .child(t("Применить ко всем", "Apply to all")),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(theme::FAINT))
-                        .child("обновит все карточки"),
+                        .child(t("обновит все карточки", "updates every card")),
                 );
             panel = panel.child(apply_panel);
         }
@@ -5267,7 +5571,13 @@ fn method_problem(method: &DetectionMethod) -> Option<String> {
         MethodKind::Prompt => {
             let prompt = method.prompt.as_deref().unwrap_or("").trim();
             if prompt.is_empty() {
-                Some("У способа не задан текстовый промпт".to_string())
+                Some(
+                    t(
+                        "У способа не задан текстовый промпт",
+                        "The method has no text prompt",
+                    )
+                    .to_string(),
+                )
             } else {
                 None
             }
@@ -5279,7 +5589,13 @@ fn method_problem(method: &DetectionMethod) -> Option<String> {
                 .filter(|sample| sample.box_xywh.is_some())
                 .count();
             if boxes == 0 {
-                Some("В способе нет боксов-образцов — настройте его на второй странице".to_string())
+                Some(
+                    t(
+                        "В способе нет боксов-образцов — настройте его на второй странице",
+                        "The method has no sample boxes — configure it on the second page",
+                    )
+                    .to_string(),
+                )
             } else {
                 None
             }
@@ -5359,7 +5675,7 @@ fn render_meta_panel(
                         .text_color(rgb(theme::MUTED))
                         .child(format!("#{:04}", index + 1)),
                 )
-                .child(div().text_xs().text_color(rgb(theme::FAINT)).child("фото")),
+                .child(div().text_xs().text_color(rgb(theme::FAINT)).child(t("фото", "photo"))),
         )
         .child(
             div()
@@ -5378,7 +5694,7 @@ fn render_meta_panel(
                 .bg(rgb(theme::BORDER_SOFT))
                 .mb(px(12.0)),
         )
-        .child(section_label("СПОСОБ ДЕТЕКЦИИ"))
+        .child(section_label(t("СПОСОБ ДЕТЕКЦИИ", "DETECTION METHOD")))
         .child(
             div()
                 .mt(px(7.0))
@@ -5421,7 +5737,10 @@ fn render_meta_panel(
                     theme::FAINT
                 }))
                 .child(if edited {
-                    format!("{hint} · сохранена ручная правка")
+                    tr!(
+                        "{hint} · сохранена ручная правка",
+                        "{hint} · manual edit saved"
+                    )
                 } else {
                     hint
                 }),
@@ -5463,23 +5782,26 @@ fn render_meta_panel(
                                 theme::FAINT
                             }))
                             .child(if !can_edit {
-                                "Маска ещё не готова"
+                                t("Маска ещё не готова", "Mask is not ready yet")
                             } else if edited {
-                                "Редактировать правку"
+                                t("Редактировать правку", "Edit correction")
                             } else {
-                                "Редактировать маску и боксы"
+                                t(
+                                    "Редактировать маску и боксы",
+                                    "Edit mask and boxes",
+                                )
                             }),
                     ),
             ),
         )
-        .child(div().mt(px(10.0)).child(section_label("ОЦЕНКА")))
+        .child(div().mt(px(10.0)).child(section_label(t("ОЦЕНКА", "VERDICT"))))
         .child(
             div()
                 .mt(px(4.0))
                 .child(verdict_row(
                     index,
                     Verdict::Good,
-                    "пиздато",
+                    t("пиздато", "good"),
                     verdict == Verdict::Good,
                     theme::GOOD,
                     theme::GOOD_DARK,
@@ -5488,7 +5810,7 @@ fn render_meta_panel(
                 .child(verdict_row(
                     index,
                     Verdict::Bad,
-                    "хуево",
+                    t("хуево", "bad"),
                     verdict == Verdict::Bad,
                     theme::BAD,
                     theme::BAD_DARK,
@@ -5511,8 +5833,9 @@ fn render_photo(
     let (badge, color, background) = match &result {
         ResultState::Loading { message } => (message.clone(), theme::ACCENT, theme::ACCENT_DARK),
         ResultState::Error { message } => (
-            format!(
+            tr!(
                 "Ошибка: {}",
+                "Error: {}",
                 message.lines().next().unwrap_or(message.as_str())
             ),
             theme::BAD,
@@ -5521,7 +5844,7 @@ fn render_photo(
         ResultState::Ready {
             instances: Some(0), ..
         } => (
-            format!("{title} · ничего не найдено"),
+            tr!("{title} · ничего не найдено", "{title} · nothing found"),
             theme::TEXT_SOFT,
             theme::BORDER_SOFT,
         ),
@@ -5531,8 +5854,9 @@ fn render_photo(
             edited: true,
             ..
         } => (
-            format!(
+            tr!(
                 "{title} · ручная правка · объектов: {count}{}",
+                "{title} · manual edit · objects: {count}{}",
                 score
                     .map(|value| format!(" · {value:.2}"))
                     .unwrap_or_default()
@@ -5545,8 +5869,9 @@ fn render_photo(
             score,
             ..
         } => (
-            format!(
+            tr!(
                 "{title} · объектов: {count}{}",
+                "{title} · objects: {count}{}",
                 score
                     .map(|value| format!(" · {value:.2}"))
                     .unwrap_or_default()
@@ -5604,7 +5929,7 @@ fn render_photo(
                     div()
                         .text_sm()
                         .text_color(rgb(theme::FAINT))
-                        .child("Загрузка…")
+                        .child(t("Загрузка…", "Loading…"))
                         .into_any_element()
                 })
                 .with_fallback(move || {
@@ -5617,7 +5942,7 @@ fn render_photo(
                             div()
                                 .text_sm()
                                 .text_color(rgb(theme::MUTED))
-                                .child("Не удалось загрузить"),
+                                .child(t("Не удалось загрузить", "Could not load")),
                         )
                         .child(
                             div()
@@ -5677,7 +6002,7 @@ fn render_photo(
                 .bg(rgba(0x090a0de0))
                 .text_xs()
                 .text_color(rgb(theme::FAINT))
-                .child("показано исходное фото"),
+                .child(t("показано исходное фото", "showing the source photo")),
         );
     }
 
@@ -5691,8 +6016,8 @@ fn confidence_text(score: Option<f64>, edited: bool) -> String {
             "Confidence level: {:.0}%",
             (score * 100.0).clamp(0.0, 100.0)
         ),
-        None if edited => "Ручная правка".to_string(),
-        None => "Исходная маска".to_string(),
+        None if edited => t("Ручная правка", "Manual edit").to_string(),
+        None => t("Исходная маска", "Original mask").to_string(),
     }
 }
 
@@ -5936,7 +6261,7 @@ fn verdict_row(
         )
         .when(checked, |this| {
             this.child(div().flex_1())
-                .child(div().text_xs().text_color(rgb(accent)).child("выбрано"))
+                .child(div().text_xs().text_color(rgb(accent)).child(t("выбрано", "selected")))
         })
         .into_any_element()
 }

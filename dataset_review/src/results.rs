@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dataset::{DetectionMethod, MethodKind};
+use crate::i18n::tr;
 
 pub const DEFAULT_CONFIDENCE: f64 = 0.7;
 
@@ -240,11 +241,11 @@ pub fn write_metadata(
     metadata: &ResultMetadata,
 ) -> Result<(), String> {
     fs::create_dir_all(masks_dir)
-        .map_err(|error| format!("Не удалось создать {}: {error}", masks_dir.display()))?;
+        .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", masks_dir.display()))?;
     let bytes = serde_json::to_vec_pretty(metadata)
-        .map_err(|error| format!("Не удалось сериализовать метаданные результата: {error}"))?;
+        .map_err(|error| tr!("Не удалось сериализовать метаданные результата: {error}", "Could not serialize the result metadata: {error}"))?;
     fs::write(metadata_path(masks_dir, key), bytes)
-        .map_err(|error| format!("Не удалось записать метаданные результата: {error}"))
+        .map_err(|error| tr!("Не удалось записать метаданные результата: {error}", "Could not write the result metadata: {error}"))
 }
 
 /// Sibling `semantic_masks` directory for the migrated dataset.
@@ -275,10 +276,10 @@ pub fn write_original_overlay(
     visible: VisibleClasses,
 ) -> Result<OriginalOverlay, String> {
     let image = image::open(image_path)
-        .map_err(|error| format!("Не удалось открыть {}: {error}", image_path.display()))?
+        .map_err(|error| tr!("Не удалось открыть {}: {error}", "Could not open {}: {error}", image_path.display()))?
         .to_rgb8();
     let mask = image::open(mask_path)
-        .map_err(|error| format!("Не удалось открыть {}: {error}", mask_path.display()))?
+        .map_err(|error| tr!("Не удалось открыть {}: {error}", "Could not open {}: {error}", mask_path.display()))?
         .to_luma8();
 
     let image_size = write_class_overlay(&image, &mask, output_path, visible)?;
@@ -300,8 +301,9 @@ pub fn write_class_overlay(
     visible: VisibleClasses,
 ) -> Result<[u32; 2], String> {
     if image.dimensions() != mask.dimensions() {
-        return Err(format!(
+        return Err(tr!(
             "Размер маски {}x{} не совпадает с фотографией {}x{}",
+            "Mask size {}x{} does not match the photograph {}x{}",
             mask.width(),
             mask.height(),
             image.width(),
@@ -327,11 +329,11 @@ pub fn write_class_overlay(
 
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", parent.display()))?;
     }
     overlay
         .save(output_path)
-        .map_err(|error| format!("Не удалось записать {}: {error}", output_path.display()))?;
+        .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", output_path.display()))?;
 
     Ok([image.width(), image.height()])
 }
@@ -340,7 +342,7 @@ pub fn write_class_overlay(
 pub fn read_class_mask(path: &Path) -> Result<image::GrayImage, String> {
     image::open(path)
         .map(|image| image.to_luma8())
-        .map_err(|error| format!("Не удалось открыть маску {}: {error}", path.display()))
+        .map_err(|error| tr!("Не удалось открыть маску {}: {error}", "Could not open the mask {}: {error}", path.display()))
 }
 
 /// Keep only one class of a class mask as a 0/255 binary mask.
@@ -490,8 +492,9 @@ pub struct Sam3Worker {
 impl Sam3Worker {
     pub fn start(python: PathBuf, script: PathBuf, log_path: PathBuf) -> Result<Self, String> {
         if !script.is_file() {
-            return Err(format!(
+            return Err(tr!(
                 "Не найден скрипт SAM 3 worker: {}",
+                "SAM 3 worker script not found: {}",
                 script.display()
             ));
         }
@@ -505,7 +508,7 @@ impl Sam3Worker {
                 run_worker(python, script, thread_log_path, receiver);
                 thread_alive.store(false, Ordering::SeqCst);
             })
-            .map_err(|error| format!("Не удалось запустить поток SAM 3: {error}"))?;
+            .map_err(|error| tr!("Не удалось запустить поток SAM 3: {error}", "Could not start the SAM 3 thread: {error}"))?;
         Ok(Self { requests, alive })
     }
 
@@ -540,7 +543,7 @@ fn run_worker(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let message = format!("Не удалось запустить Python {}: {error}", python.display());
+            let message = tr!("Не удалось запустить Python {}: {error}", "Could not start Python {}: {error}", python.display());
             for request in requests {
                 let _ = request.reply.send(worker_failure(&message, &log_path));
             }
@@ -549,7 +552,7 @@ fn run_worker(
     };
 
     let Some(stdin) = child.stdin.take() else {
-        let message = "Python worker не отдал stdin";
+        let message = crate::i18n::t("Python worker не отдал stdin", "Python worker did not provide stdin");
         for request in requests {
             let _ = request.reply.send(worker_failure(message, &log_path));
         }
@@ -557,7 +560,7 @@ fn run_worker(
         return;
     };
     let Some(stdout) = child.stdout.take() else {
-        let message = "Python worker не отдал stdout";
+        let message = crate::i18n::t("Python worker не отдал stdout", "Python worker did not provide stdout");
         for request in requests {
             let _ = request.reply.send(worker_failure(message, &log_path));
         }
@@ -572,7 +575,7 @@ fn run_worker(
             Ok(line) => line,
             Err(error) => {
                 let _ = request.reply.send(worker_failure(
-                    &format!("Не удалось сериализовать запрос SAM 3: {error}"),
+                    &tr!("Не удалось сериализовать запрос SAM 3: {error}", "Could not serialize the SAM 3 request: {error}"),
                     &log_path,
                 ));
                 continue;
@@ -583,7 +586,10 @@ fn run_worker(
             .is_err()
         {
             let _ = request.reply.send(worker_failure(
-                "SAM 3 worker закрыл входной поток",
+                crate::i18n::t(
+                    "SAM 3 worker закрыл входной поток",
+                    "SAM 3 worker closed the input stream",
+                ),
                 &log_path,
             ));
             break;
@@ -594,14 +600,17 @@ fn run_worker(
             match reader.read_line(&mut line) {
                 Ok(0) => {
                     break worker_failure(
-                        "SAM 3 worker завершился, не вернув результат",
+                        crate::i18n::t(
+                            "SAM 3 worker завершился, не вернув результат",
+                            "SAM 3 worker exited without returning a result",
+                        ),
                         &log_path,
                     );
                 }
                 Ok(_) => {}
                 Err(error) => {
                     break worker_failure(
-                        &format!("Не удалось прочитать ответ SAM 3: {error}"),
+                        &tr!("Не удалось прочитать ответ SAM 3: {error}", "Could not read the SAM 3 response: {error}"),
                         &log_path,
                     );
                 }
@@ -683,9 +692,13 @@ fn instance_box(value: &Value) -> Option<InstanceBox> {
 fn worker_failure(message: &str, log_path: &Path) -> WorkerResponse {
     let tail = log_tail(log_path);
     let error = if tail.is_empty() {
-        format!("{message}. Лог: {}", log_path.display())
+        tr!("{message}. Лог: {}", "{message}. Log: {}", log_path.display())
     } else {
-        format!("{message}. Лог: {}\n{tail}", log_path.display())
+        tr!(
+            "{message}. Лог: {}\n{tail}",
+            "{message}. Log: {}\n{tail}",
+            log_path.display()
+        )
     };
     WorkerResponse {
         ok: false,

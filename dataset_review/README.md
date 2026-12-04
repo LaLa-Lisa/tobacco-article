@@ -6,6 +6,11 @@ dataset.
 
 ![Review feed](docs/page1.png)
 
+The interface is available in Russian and English. The **RU / EN** switch in the
+header changes it immediately and is remembered in `state/language.txt`; user
+data such as method names, prompts and paths is never translated. The startup
+language can be forced with `--lang en` or `DATASET_REVIEW_LANG=en`.
+
 The first page is the working review feed. Its right-hand photo shows the result
 of the selected detection method, not just the source image. A photograph's
 active mask and boxes can be corrected in a per-photo editor, and the reviewed
@@ -159,6 +164,9 @@ that folder. The chosen root is remembered in `state/export_root.txt` for the
 next launch; `DATASET_REVIEW_EXPORTS` and `--exports` take priority over it. The
 default root is `dataset_review/exports`.
 
+The current export contents, mask provenance and the missing box files are
+documented in [docs/export-audit.md](docs/export-audit.md) (Russian).
+
 While the export runs, the same row shows a progress bar with `written / total`
 and a red **Отмена** button. Cancelling stops the job after the current
 photograph, writes the files already produced and still creates the manifest
@@ -216,6 +224,7 @@ Defaults are resolved relative to this package:
 | Manual mask/box edits | `state/edits.json` (git-ignored) |
 | Edit masks and overlays | `state/edits` (git-ignored) |
 | Saved export root | `state/export_root.txt` (git-ignored) |
+| Interface language | `state/language.txt` (git-ignored) |
 | Dataset exports | `exports` (git-ignored) |
 | Result overlays | `state/masks` (git-ignored) |
 | SAM 3 worker log | `state/sam3_worker.log` (git-ignored) |
@@ -235,6 +244,7 @@ $env:DATASET_REVIEW_EDIT_MASKS = "E:\path\to\edits"
 $env:DATASET_REVIEW_EXPORTS = "E:\path\to\exports"
 $env:DATASET_REVIEW_PYTHON = "E:\path\to\.venv\Scripts\python.exe"
 $env:DATASET_REVIEW_DEFAULT_VARIANT = "original"
+$env:DATASET_REVIEW_LANG = "en"
 
 cargo run
 ```
@@ -248,6 +258,7 @@ cargo run -- --edits E:\path\to\edits.json --edit-masks E:\path\to\edits
 cargo run -- --exports E:\path\to\exports
 cargo run -- --python E:\path\to\.venv\Scripts\python.exe
 cargo run -- --default-variant reference_box
+cargo run -- --lang en
 ```
 
 The review state is a small JSON document keyed by file name:
@@ -399,6 +410,7 @@ dataset_review/
     ├── edits.rs          # manual edit store, class masks and overlay cache
     ├── export.rs         # dataset export directories and manifests
     ├── folder_picker.rs  # native Windows folder dialog for the export root
+    ├── i18n.rs           # Russian/English interface strings and language choice
     ├── results.rs        # result keys, overlays, worker client, cache
     └── theme.rs          # colours
 ```
@@ -417,8 +429,9 @@ and the export manifest.
 | --- | --- |
 | `cargo build --offline` | OK |
 | `cargo build --release --offline` | OK |
-| `cargo test --offline` | 25 tests pass |
+| `cargo test --offline` | 28 tests pass |
 | `cargo clippy --offline --all-targets` | no warnings from the app |
+| RU/EN switch, startup language from `--lang`/`DATASET_REVIEW_LANG`, saved in `state/language.txt` | language/plural unit tests pass; visual switch not re-captured |
 | Feed renders 2508 photos, wheel scrolling and lazy image loading | OK |
 | Scrollbar thumb follows the feed; track click and drag scroll the list | OK |
 | Dropdown opens over a card and outside click closes it | OK |

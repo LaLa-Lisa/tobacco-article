@@ -6,6 +6,8 @@
 
 use std::path::PathBuf;
 
+use crate::i18n;
+
 #[cfg(target_os = "windows")]
 pub fn pick_folder() -> Option<PathBuf> {
     use std::ptr::{null, null_mut};
@@ -19,9 +21,15 @@ pub fn pick_folder() -> Option<PathBuf> {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-    let title: Vec<u16> = "Выберите папку для выгрузки датасета\0"
-        .encode_utf16()
-        .collect();
+    let title: Vec<u16> = format!(
+        "{}\0",
+        i18n::t(
+            "Выберите папку для выгрузки датасета",
+            "Choose a folder for the dataset export"
+        )
+    )
+    .encode_utf16()
+    .collect();
     let mut display_name = [0u16; 260];
     let mut path_buffer = [0u16; 1024];
 

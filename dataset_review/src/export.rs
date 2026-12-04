@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
 use crate::results::{self, VisibleClasses};
 
 const EXPORT_VERSION: u32 = 1;
@@ -42,10 +43,10 @@ pub fn remember_root(root: &Path) -> Result<(), String> {
     let path = saved_root_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", parent.display()))?;
     }
     fs::write(&path, root.display().to_string())
-        .map_err(|error| format!("Не удалось сохранить {}: {error}", path.display()))
+        .map_err(|error| tr!("Не удалось сохранить {}: {error}", "Could not save {}: {error}", path.display()))
 }
 
 fn setting(flag: &str, environment: &str) -> Option<String> {
@@ -92,7 +93,7 @@ pub struct ExportInput<'a> {
 /// Create a fresh timestamped export directory.
 pub fn create_run_dir(root: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(root)
-        .map_err(|error| format!("Не удалось создать {}: {error}", root.display()))?;
+        .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", root.display()))?;
 
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -108,7 +109,7 @@ pub fn create_run_dir(root: &Path) -> Result<PathBuf, String> {
     for directory in ["images", "masks/tobacco", "masks/weed", "overlays"] {
         let path = candidate.join(directory);
         fs::create_dir_all(&path)
-            .map_err(|error| format!("Не удалось создать {}: {error}", path.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", path.display()))?;
     }
     Ok(candidate)
 }
@@ -117,8 +118,9 @@ pub fn create_run_dir(root: &Path) -> Result<PathBuf, String> {
 pub fn write_item(dir: &Path, input: ExportInput<'_>) -> Result<ExportRow, String> {
     let (width, height) = input.tobacco.dimensions();
     if input.weed.dimensions() != (width, height) {
-        return Err(format!(
+        return Err(tr!(
             "Маски {} имеют разные размеры: {}x{} и {}x{}",
+            "Masks for {} have different sizes: {}x{} and {}x{}",
             input.image_name,
             width,
             height,
@@ -133,19 +135,19 @@ pub fn write_item(dir: &Path, input: ExportInput<'_>) -> Result<ExportRow, Strin
     let overlays_dir = dir.join("overlays");
 
     fs::copy(input.source_image, images_dir.join(input.image_name))
-        .map_err(|error| format!("Не удалось скопировать {}: {error}", input.image_name))?;
+        .map_err(|error| tr!("Не удалось скопировать {}: {error}", "Could not copy {}: {error}", input.image_name))?;
 
     let tobacco_mask = tobacco_dir.join(input.image_name);
     input
         .tobacco
         .save(&tobacco_mask)
-        .map_err(|error| format!("Не удалось записать {}: {error}", tobacco_mask.display()))?;
+        .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", tobacco_mask.display()))?;
 
     let weed_mask = weed_dir.join(input.image_name);
     input
         .weed
         .save(&weed_mask)
-        .map_err(|error| format!("Не удалось записать {}: {error}", weed_mask.display()))?;
+        .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", weed_mask.display()))?;
 
     // Combined class mask for the human-readable overlay: tobacco wins where
     // the two masks overlap.
@@ -160,8 +162,9 @@ pub fn write_item(dir: &Path, input: ExportInput<'_>) -> Result<ExportRow, Strin
     });
     let overlay_path = overlays_dir.join(input.image_name);
     let image = image::open(input.source_image).map_err(|error| {
-        format!(
+        tr!(
             "Не удалось открыть {} для оверлея: {error}",
+            "Could not open {} for the overlay: {error}",
             input.source_image.display()
         )
     })?;
@@ -229,9 +232,9 @@ pub fn finish(
 
     let json_path = dir.join("manifest.json");
     let bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|error| format!("Не удалось сериализовать манифест: {error}"))?;
+        .map_err(|error| tr!("Не удалось сериализовать манифест: {error}", "Could not serialize the manifest: {error}"))?;
     fs::write(&json_path, bytes)
-        .map_err(|error| format!("Не удалось записать {}: {error}", json_path.display()))?;
+        .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", json_path.display()))?;
 
     let mut csv = String::from(
         "image,method,method_name,edited,width,height,tobacco_pixels,weed_pixels,tobacco_mask,weed_mask,overlay\n",
@@ -254,7 +257,7 @@ pub fn finish(
     }
     let csv_path = dir.join("manifest.csv");
     fs::write(&csv_path, csv)
-        .map_err(|error| format!("Не удалось записать {}: {error}", csv_path.display()))?;
+        .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", csv_path.display()))?;
 
     Ok(json_path)
 }

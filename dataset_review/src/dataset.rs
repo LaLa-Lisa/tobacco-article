@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::{self, Lang, tr};
+
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const STORE_VERSION: u32 = 1;
 const METHODS_VERSION: u32 = 1;
@@ -24,26 +26,41 @@ pub struct ImageItem {
 #[derive(Clone, Copy, Debug)]
 pub struct Variant {
     pub id: &'static str,
-    pub title: &'static str,
-    pub hint: &'static str,
+}
+
+impl Variant {
+    pub fn title(self) -> &'static str {
+        match self.id {
+            "reference_box" => i18n::t("Reference box", "Reference box"),
+            "text" => i18n::t("Текстовый промпт", "Text prompt"),
+            "original" => i18n::t("Исходная маска", "Original mask"),
+            _ => self.id,
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self.id {
+            "reference_box" => i18n::t(
+                "Один эталонный бокс с выбранной картинки",
+                "One sample box from a selected image",
+            ),
+            "text" => i18n::t(
+                "Tobacco задаётся текстом для SAM 3",
+                "Tobacco is described by a text prompt for SAM 3",
+            ),
+            "original" => i18n::t(
+                "Разметка исходного датасета без SAM 3",
+                "Original dataset annotation without SAM 3",
+            ),
+            _ => self.id,
+        }
+    }
 }
 
 pub const VARIANTS: [Variant; 3] = [
-    Variant {
-        id: "reference_box",
-        title: "Reference box",
-        hint: "Один эталонный бокс с выбранной картинки",
-    },
-    Variant {
-        id: "text",
-        title: "Текстовый промпт",
-        hint: "Tobacco задаётся текстом для SAM 3",
-    },
-    Variant {
-        id: "original",
-        title: "Исходная маска",
-        hint: "Разметка исходного датасета без SAM 3",
-    },
+    Variant { id: "reference_box" },
+    Variant { id: "text" },
+    Variant { id: "original" },
 ];
 
 pub const FALLBACK_VARIANT_ID: &str = "original";
@@ -301,10 +318,14 @@ pub struct DetectionMethod {
 impl DetectionMethod {
     pub fn hint(&self) -> String {
         match self.kind {
-            MethodKind::Prompt => format!(
-                "SAM 3 получает текст «{}»",
-                self.prompt.as_deref().unwrap_or("tobacco plant")
-            ),
+            MethodKind::Prompt => {
+                let prompt = self.prompt.as_deref().unwrap_or("tobacco plant");
+                if i18n::lang() == Lang::Ru {
+                    format!("SAM 3 получает текст «{prompt}»")
+                } else {
+                    format!("SAM 3 receives the prompt “{prompt}”")
+                }
+            }
             MethodKind::ReferenceBox => {
                 let boxes = self
                     .samples
@@ -312,19 +333,25 @@ impl DetectionMethod {
                     .filter(|sample| sample.box_xywh.is_some())
                     .count();
                 if self.samples.is_empty() {
-                    "Выберите изображения и нарисуйте бокс-образец".to_string()
+                    i18n::t(
+                        "Выберите изображения и нарисуйте бокс-образец",
+                        "Choose images and draw a sample box",
+                    )
+                    .to_string()
                 } else {
                     format!(
                         "{} {}, {} {}",
                         self.samples.len(),
-                        plural_ru(
+                        i18n::plural(
                             self.samples.len(),
                             "изображение",
                             "изображения",
-                            "изображений"
+                            "изображений",
+                            "image",
+                            "images"
                         ),
                         boxes,
-                        plural_ru(boxes, "бокс", "бокса", "боксов")
+                        i18n::plural(boxes, "бокс", "бокса", "боксов", "box", "boxes")
                     )
                 }
             }
@@ -399,20 +426,20 @@ impl MethodStore {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
-            .ok_or_else(|| format!("У пути {} нет родительской папки", path.display()))?;
+            .ok_or_else(|| tr!("У пути {} нет родительской папки", "Path {} has no parent folder", path.display()))?;
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", parent.display()))?;
 
         let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("Не удалось сериализовать способы: {error}"))?;
+            .map_err(|error| tr!("Не удалось сериализовать способы: {error}", "Could not serialize the methods: {error}"))?;
         let temporary = path.with_extension("json.tmp");
         fs::write(&temporary, &bytes)
-            .map_err(|error| format!("Не удалось записать {}: {error}", temporary.display()))?;
+            .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", temporary.display()))?;
 
         if fs::rename(&temporary, path).is_err() {
             let _ = fs::remove_file(path);
             fs::rename(&temporary, path)
-                .map_err(|error| format!("Не удалось заменить {}: {error}", path.display()))?;
+                .map_err(|error| tr!("Не удалось заменить {}: {error}", "Could not replace {}: {error}", path.display()))?;
         }
 
         Ok(())
@@ -476,25 +503,6 @@ impl MethodStore {
     }
 }
 
-fn plural_ru(
-    count: usize,
-    one: &'static str,
-    few: &'static str,
-    many: &'static str,
-) -> &'static str {
-    let last_two = count % 100;
-    let last = count % 10;
-    if (11..=14).contains(&last_two) {
-        many
-    } else if last == 1 {
-        one
-    } else if (2..=4).contains(&last) {
-        few
-    } else {
-        many
-    }
-}
-
 /// Parse a methods file, discarding the removed `yolo_boxes` method.
 fn parse_methods(raw: &str) -> Option<MethodStore> {
     let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -517,7 +525,7 @@ fn parse_methods(raw: &str) -> Option<MethodStore> {
 /// List supported images in `dir`, sorted naturally (`image_2` before `image_10`).
 pub fn scan_images(dir: &Path) -> Result<Vec<ImageItem>, String> {
     let entries = fs::read_dir(dir)
-        .map_err(|error| format!("Не удалось прочитать {}: {error}", dir.display()))?;
+        .map_err(|error| tr!("Не удалось прочитать {}: {error}", "Could not read {}: {error}", dir.display()))?;
 
     let mut items = Vec::new();
     for entry in entries.flatten() {
@@ -547,8 +555,9 @@ pub fn scan_images(dir: &Path) -> Result<Vec<ImageItem>, String> {
     items.sort_by(|left, right| natural_cmp(&left.name, &right.name));
 
     if items.is_empty() {
-        return Err(format!(
+        return Err(tr!(
             "В {} нет поддерживаемых изображений ({})",
+            "No supported images in {} ({})",
             dir.display(),
             IMAGE_EXTENSIONS.join(", ")
         ));
@@ -630,22 +639,22 @@ impl ReviewStore {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let parent = path
             .parent()
-            .ok_or_else(|| format!("У пути {} нет родительской папки", path.display()))?;
+            .ok_or_else(|| tr!("У пути {} нет родительской папки", "Path {} has no parent folder", path.display()))?;
         fs::create_dir_all(parent)
-            .map_err(|error| format!("Не удалось создать {}: {error}", parent.display()))?;
+            .map_err(|error| tr!("Не удалось создать {}: {error}", "Could not create {}: {error}", parent.display()))?;
 
         let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| format!("Не удалось сериализовать состояние: {error}"))?;
+            .map_err(|error| tr!("Не удалось сериализовать состояние: {error}", "Could not serialize the review state: {error}"))?;
 
         let temporary = path.with_extension("json.tmp");
         fs::write(&temporary, &bytes)
-            .map_err(|error| format!("Не удалось записать {}: {error}", temporary.display()))?;
+            .map_err(|error| tr!("Не удалось записать {}: {error}", "Could not write {}: {error}", temporary.display()))?;
 
         if fs::rename(&temporary, path).is_err() {
             // Windows rename does not always replace an existing destination.
             let _ = fs::remove_file(path);
             fs::rename(&temporary, path)
-                .map_err(|error| format!("Не удалось заменить {}: {error}", path.display()))?;
+                .map_err(|error| tr!("Не удалось заменить {}: {error}", "Could not replace {}: {error}", path.display()))?;
         }
 
         Ok(())
