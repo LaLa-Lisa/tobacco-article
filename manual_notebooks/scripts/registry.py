@@ -57,10 +57,21 @@ for name, checkpoint in (("yolo26n-sem", "yolo26n-sem.pt"), ("yolo26s-sem", "yol
     MODELS_REGESTRY[name] = ModelSpec(name, "ultralytics", "semantic", "YOLO", checkpoint,
                                       frozenset({"download", "train"}))
 
-_add("rtmdet rtmdet-x faster-rcnn", backend="mmdetection", constructor=None,
-     operations=frozenset(), note="Disabled: this MMDetection variant is not implemented")
-_add("rtmdet-ins", backend="mmdetection", task="segment", constructor=None,
-     operations=frozenset(), note="Disabled: this MMDetection variant is not implemented")
+# Детекторы MMDetection 3.3.0: конкретные варианты официального model zoo.
+# Имя конфига берётся из metafile (`constructor`), файл весов задаётся явно;
+# размер выбран осознанно и не выводится из идентификатора.
+for name, constructor, checkpoint in [
+    ("rtmdet", "rtmdet_s_8xb32-300e_coco", "rtmdet_s_8xb32-300e_coco_20220905_161602-387a891e.pth"),
+    ("rtmdet-x", "rtmdet_x_8xb32-300e_coco", "rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth"),
+    ("faster-rcnn", "faster-rcnn_r50_fpn_1x_coco", "faster_rcnn_r50_fpn_1x_coco_20200130-047c8118.pth"),
+]:
+    MODELS_REGESTRY[name] = ModelSpec(name, "mmdetection", "detect", constructor, checkpoint, FULL)
+
+# RTMDet-Ins: instance-сегментация; маска живёт в единой голове bbox_head.
+# Обучение требует полигональной разметки — текущий детекционный датасет её не даёт.
+MODELS_REGESTRY["rtmdet-ins"] = ModelSpec(
+    "rtmdet-ins", "mmdetection", "segment", "rtmdet-ins_tiny_8xb32-300e_coco",
+    "rtmdet-ins_tiny_8xb32-300e_coco_20221130_151727-ec670f7e.pth", FULL)
 _add("rf-detr", backend="rfdetr", constructor=None)
 _add("rf-detr-seg", backend="rfdetr", task="segment", constructor=None)
 for suffix, size in [("n", "Nano"), ("s", "Small"), ("m", "Medium"), ("l", "Large")]:

@@ -1,4 +1,10 @@
-"""Адаптер RTMDet-Tiny для MMDetection 3.3.0."""
+"""Адаптер MMDetection 3.3.0: RTMDet, Faster R-CNN и RTMDet-Ins.
+
+Варианты берутся из официального model zoo: имя конфига — `constructor`,
+файл весов — `checkpoint` из реестра. Пакет провайдера импортируется только
+при выполнении операций.
+"""
+from copy import deepcopy
 from dataclasses import asdict
 from importlib.metadata import version
 import json
@@ -16,6 +22,8 @@ from ..contracts import ModelArtifacts, Prediction, TrainingRun, UnsupportedOper
 from ..mmdet_dataset import export_coco
 from ..yolo_dataset import digest
 
+CHECKPOINT_BASE = 'https://download.openmmlab.com/mmdetection'
+
 
 def _provider():
     import mmdet
@@ -25,8 +33,27 @@ def _provider():
 
 
 def _require(spec, operation):
-    if spec != cmn.MODELS_REGESTRY['rtmdet-tiny'] or spec.unavailable_reason(operation):
-        raise UnsupportedOperation(f'{spec.id}: only RTMDet-Tiny detection is supported')
+    if spec.backend != 'mmdetection':
+        raise UnsupportedOperation(f'{spec.id}: only MMDetection integration models are supported')
+    reason = spec.unavailable_reason(operation)
+    if reason:
+        raise UnsupportedOperation(f'{spec.id}: {reason}')
+    if not spec.constructor or not spec.checkpoint:
+        raise UnsupportedOperation(f'{spec.id}: a concrete MMDetection variant is required')
+    if Path(spec.checkpoint).name != spec.checkpoint:
+        raise ValueError('Checkpoint must be an upstream filename')
+
+
+def _source(spec):
+    """Каталог конфига в пакете MMDetection, имя файла и URL чекпоинта."""
+    name = spec.constructor
+    if name.startswith('faster-rcnn'):
+        # Конфиг и каталог весов исторически используют разные разделители.
+        directory = name.replace('-', '_')
+        return 'faster_rcnn', f'{name}.py', f'{CHECKPOINT_BASE}/v2.0/faster_rcnn/{directory}/{spec.checkpoint}'
+    if name.startswith('rtmdet'):
+        return 'rtmdet', f'{name}.py', f'{CHECKPOINT_BASE}/v3.0/rtmdet/{name}/{spec.checkpoint}'
+    raise ValueError(f'Unknown MMDetection config family: {name!r}')
 
 
 def _pair(spec, artifacts):
@@ -36,11 +63,13 @@ def _pair(spec, artifacts):
     return pair
 
 
-def _training_config(initial, record, directory, config, workers):
+def _training_config(initial, record, directory, config, workers, spec):
     from mmengine.config import Config
     cfg = Config.fromfile(initial.config)
     size = (config.image_size, config.image_size)
+    segment = spec.task == 'segment'
     cfg.model.backbone.init_cfg = None
+    # RTMDet-Ins держит маску в едином bbox_head, отдельного mask_head нет.
     cfg.model.bbox_head.num_classes = len(record['names'])
     cfg.load_from = str(initial.checkpoint.resolve())
     cfg.work_dir = str(directory)
@@ -48,28 +77,41 @@ def _training_config(initial, record, directory, config, workers):
     cfg.train_cfg = dict(type='EpochBasedTrainLoop', max_epochs=config.epochs, val_interval=1)
     # Короткий пилот использует постоянный шаг и пайплайн без смешивания изображений.
     cfg.param_scheduler = []
-    cfg.custom_hooks = [hook for hook in cfg.custom_hooks if hook.type != 'PipelineSwitchHook']
-    cfg.default_hooks.checkpoint.update(interval=1, save_best='coco/bbox_mAP', rule='greater')
-    cfg.train_pipeline = [dict(type='LoadImageFromFile'), dict(type='LoadAnnotations', with_bbox=True),
+    try:
+        hooks = list(cfg.custom_hooks)
+    except (AttributeError, KeyError):
+        # У Faster R-CNN базовый конфиг не задаёт custom_hooks вовсе.
+        hooks = []
+    cfg.custom_hooks = [hook for hook in hooks if hook.get('type') != 'PipelineSwitchHook']
+    cfg.default_hooks.checkpoint.update(
+        interval=1, save_best='coco/segm_mAP' if segment else 'coco/bbox_mAP', rule='greater')
+    annotations = dict(with_bbox=True, with_mask=True) if segment else dict(with_bbox=True)
+    cfg.train_pipeline = [dict(type='LoadImageFromFile'), dict(type='LoadAnnotations', **annotations),
                           dict(type='Resize', scale=size, keep_ratio=True), dict(type='RandomFlip', prob=0.5),
                           dict(type='Pad', size=size, pad_val=dict(img=(114, 114, 114))),
                           dict(type='PackDetInputs')]
     for transform in cfg.test_pipeline:
         if transform.type == 'Resize':
             transform.scale = size
-        if transform.type == 'Pad':
+        elif transform.type == 'Pad' and 'size' in transform:
+            # У Faster R-CNN Pad задан через size_divisor, его не подменяем.
             transform.size = size
     for split in ('train', 'val', 'test'):
         # Для вывода SDK ожидает test_dataloader даже при отсутствии тестовой выборки.
         info = record['splits'].get(split, record['splits']['val'])
-        loader = cfg[f'{split}_dataloader']
+        # `test_dataloader = val_dataloader` в базовом конфиге даёт общий объект,
+        # поэтому каждая выборка копируется перед изменением ann_file.
+        loader = deepcopy(cfg[f'{split}_dataloader'])
         loader.update(batch_size=config.batch if split == 'train' else 1,
                       num_workers=workers, persistent_workers=workers > 0, pin_memory=config.device != 'cpu')
         loader.dataset = dict(type='CocoDataset', ann_file=info['ann_file'], data_prefix=dict(img=''),
                               metainfo=dict(classes=tuple(record['names'])), test_mode=split != 'train',
                               filter_cfg=None, pipeline=cfg.train_pipeline if split == 'train' else cfg.test_pipeline)
+        cfg[f'{split}_dataloader'] = loader
         if split != 'train':
-            cfg[f'{split}_evaluator'].ann_file = info['ann_file']
+            evaluator = deepcopy(cfg[f'{split}_evaluator'])
+            evaluator.ann_file = info['ann_file']
+            cfg[f'{split}_evaluator'] = evaluator
     return cfg
 
 
@@ -82,14 +124,14 @@ class MMDetectionBackend:
             return pair
         mmdet = _provider()
         from mmengine.config import Config
-        upstream = Path(mmdet.__file__).parent / '.mim' / 'configs' / 'rtmdet' / f'{spec.constructor}.py'
+        group, config_name, url = _source(spec)
+        upstream = Path(mmdet.__file__).parent / '.mim' / 'configs' / group / config_name
         checkpoint.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=checkpoint.parent) as tmp:
             cfg = Path(tmp) / pair.config.name
             Config.fromfile(upstream).dump(cfg)
             if not checkpoint.is_file() or not checkpoint.stat().st_size:
                 staged = Path(tmp) / checkpoint.name
-                url = f'https://download.openmmlab.com/mmdetection/v3.0/rtmdet/{spec.constructor}/{checkpoint.name}'
                 urlretrieve(url, staged)
                 if not digest(staged).startswith(checkpoint.stem.rsplit('-', 1)[1]):
                     raise ValueError('Downloaded checkpoint checksum mismatch')
@@ -109,8 +151,8 @@ class MMDetectionBackend:
 
     def train(self, spec, initial, dataset, config):
         _require(spec, 'train')
-        if dataset.task != 'detect':
-            raise UnsupportedOperation('RTMDet-Tiny requires a detection dataset')
+        if dataset.task != spec.task:
+            raise UnsupportedOperation(f'{spec.id}: dataset task {dataset.task} does not match {spec.task}')
         initial = _pair(spec, initial)
         options = config.options_for(spec.backend)
         workers = options.get('num_workers', 0)
@@ -132,7 +174,7 @@ class MMDetectionBackend:
         try:
             record = export_coco(dataset, directory / 'dataset')
             metadata['dataset'] = record
-            _training_config(initial, record, directory, config, workers).dump(cfg_path)
+            _training_config(initial, record, directory, config, workers, spec).dump(cfg_path)
             environment = os.environ.copy()
             if config.device == 'cpu':
                 environment['CUDA_VISIBLE_DEVICES'] = ''
@@ -173,7 +215,7 @@ class MMDetectionPredictor:
         from PIL import Image
         from mmdet.apis import inference_detector
         if prompts or options:
-            raise UnsupportedOperation('RTMDet-Tiny supports conf and imgsz only')
+            raise UnsupportedOperation('MMDetection supports conf and imgsz only')
         if imgsz is not None and self.scale != (imgsz, imgsz):
             raise ValueError(f'imgsz must match the config scale {self.scale}')
         if not 0 <= conf <= 1:
@@ -190,8 +232,17 @@ class MMDetectionPredictor:
         native = inference_detector(self.model, image)
         instances = native.pred_instances.cpu().numpy()
         keep = instances.scores >= conf
+        # RTMDet-Ins возвращает маски экземпляров; у детекторов их нет.
+        masks = None
+        raw_masks = getattr(instances, 'masks', None)
+        if raw_masks is not None:
+            masks = np.asarray(raw_masks, dtype=bool)
+            if masks.shape[-2:] != tuple(native.ori_shape[:2]):
+                raise ValueError('Provider masks must use original-image coordinates')
+            masks = masks[keep]
         return [Prediction(tuple(native.ori_shape[:2]), instances.bboxes[keep], instances.scores[keep],
-                           instances.labels[keep], dict(enumerate(self.model.dataset_meta['classes'])), None, native)]
+                           instances.labels[keep], dict(enumerate(self.model.dataset_meta['classes'])),
+                           masks, native)]
 
 
 def _run_training(config_path, device):

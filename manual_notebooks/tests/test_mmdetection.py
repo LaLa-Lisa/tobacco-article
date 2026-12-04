@@ -129,6 +129,141 @@ class MMDetectionTest(unittest.TestCase):
                 self.backend.train(self.spec, self.artifacts, dataset, TrainConfig())
             self.assertEqual(trained_artifacts(self.spec), run.best_artifacts)
 
+    def test_variant_sources_match_model_zoo(self):
+        from scripts.backends.mmdetection import _source
+        self.assertEqual(_source(cmn.MODELS_REGESTRY['rtmdet-x']),
+                         ('rtmdet', 'rtmdet_x_8xb32-300e_coco.py',
+                          'https://download.openmmlab.com/mmdetection/v3.0/rtmdet/rtmdet_x_8xb32-300e_coco/'
+                          'rtmdet_x_8xb32-300e_coco_20220715_230555-cc79b9ae.pth'))
+        self.assertEqual(_source(cmn.MODELS_REGESTRY['faster-rcnn']),
+                         ('faster_rcnn', 'faster-rcnn_r50_fpn_1x_coco.py',
+                          'https://download.openmmlab.com/mmdetection/v2.0/faster_rcnn/'
+                          'faster_rcnn_r50_fpn_1x_coco/faster_rcnn_r50_fpn_1x_coco_20200130-047c8118.pth'))
+        self.assertEqual(_source(cmn.MODELS_REGESTRY['rtmdet-ins']),
+                         ('rtmdet', 'rtmdet-ins_tiny_8xb32-300e_coco.py',
+                          'https://download.openmmlab.com/mmdetection/v3.0/rtmdet/'
+                          'rtmdet-ins_tiny_8xb32-300e_coco/rtmdet-ins_tiny_8xb32-300e_coco_20221130_151727-ec670f7e.pth'))
+        with self.assertRaisesRegex(ValueError, 'config family'):
+            _source(SimpleNamespace(constructor='unknown-model', checkpoint='x.pth', id='x'))
+
+    def test_require_rejects_foreign_backend_and_family_specs(self):
+        from scripts.backends.mmdetection import _require
+        from scripts.contracts import ModelSpec
+        with self.assertRaises(UnsupportedOperation):
+            _require(cmn.MODELS_REGESTRY['yolov8'], 'download')
+        family = ModelSpec('family', 'mmdetection', 'detect', None, None, frozenset(), note='Disabled')
+        with self.assertRaises(UnsupportedOperation):
+            _require(family, 'download')
+
+    def test_segment_coco_export_uses_polygons(self):
+        (self.root / 'images').mkdir(exist_ok=True)
+        (self.root / 'labels').mkdir(exist_ok=True)
+        for name in ('a', 'b'):
+            Image.new('RGB', (40, 20)).save(self.root / f'images/{name}.png')
+        (self.root / 'labels/a.txt').write_text('0 .1 .1 .9 .1 .9 .9 .1 .9\n')
+        (self.root / 'train.txt').write_text('./images/a.png\n')
+        (self.root / 'val.txt').write_text('./images/b.png\n')
+        path = self.root / 'segment.yaml'
+        path.write_text('names: [tobacco]\ntrain: train.txt\nval: val.txt\n')
+        record = export_coco(DatasetSpec(path, 'segment'), self.root / 'segment_export')
+        coco = json.loads(Path(record['splits']['train']['ann_file']).read_text())
+        annotation = coco['annotations'][0]
+        self.assertEqual(coco['categories'], [{'id': 1, 'name': 'tobacco'}])
+        self.assertEqual(annotation['segmentation'], [[4.0, 2.0, 36.0, 2.0, 36.0, 18.0, 4.0, 18.0]])
+        self.assertEqual(annotation['bbox'], [4.0, 2.0, 32.0, 16.0])
+        self.assertAlmostEqual(annotation['area'], 512.0)
+        self.assertEqual(json.loads((self.root / 'segment_export/val.json').read_text())['annotations'], [])
+
+    def test_segment_prediction_returns_masks(self):
+        instances = Mock()
+        instances.cpu.return_value.numpy.return_value = SimpleNamespace(
+            bboxes=np.array([[1, 2, 8, 6]]), scores=np.array([0.5]), labels=np.array([0]),
+            masks=np.ones((1, 10, 20), dtype=bool))
+        native = SimpleNamespace(ori_shape=(10, 20), pred_instances=instances)
+        model = Mock(dataset_meta={'classes': ['tobacco']})
+        model.bbox_head.num_classes = 1
+        model.cfg.test_dataloader.dataset.pipeline = [SimpleNamespace(type='Resize', scale=(640, 640))]
+        apis = SimpleNamespace(init_detector=Mock(return_value=model), inference_detector=Mock(return_value=native))
+        with patch('scripts.backends.mmdetection._provider'), patch.dict(sys.modules, {'mmdet.apis': apis}):
+            predictor = load_model('rtmdet-ins', self.artifacts)
+            prediction = predictor.predict(Image.new('RGB', (20, 10), 'red'))[0]
+        self.assertEqual(prediction.masks.shape, (1, 10, 20))
+        self.assertTrue(prediction.masks.dtype == bool)
+        self.assertEqual(prediction.boxes_xyxy.tolist(), [[1, 2, 8, 6]])
+
+    def test_training_config_segment_binds_masks_and_tolerates_missing_hooks(self):
+        from scripts.backends import mmdetection
+
+        def wrap(value):
+            if isinstance(value, dict):
+                return FakeConfig(value)
+            if isinstance(value, list):
+                return [wrap(item) for item in value]
+            return value
+
+        class FakeConfig(dict):
+            def __init__(self, data=None):
+                super().__init__()
+                for key, value in (data or {}).items():
+                    self[key] = wrap(value)
+
+            def __getattr__(self, name):
+                try:
+                    return self[name]
+                except KeyError as exc:
+                    raise AttributeError(name) from exc
+
+            def __setattr__(self, name, value):
+                self[name] = value
+
+            def __deepcopy__(self, memo):
+                from copy import deepcopy
+                return FakeConfig({key: deepcopy(value, memo) for key, value in self.items()})
+
+            @staticmethod
+            def fromfile(path):
+                return FakeConfig({
+                    'model': {'backbone': {'init_cfg': {'type': 'Pretrained'}},
+                              'bbox_head': {'num_classes': 80}},
+                    'custom_hooks': [{'type': 'EMAHook'}, {'type': 'PipelineSwitchHook'}],
+                    'default_hooks': {'checkpoint': {'type': 'CheckpointHook'}},
+                    'test_pipeline': [{'type': 'Resize', 'scale': (1333, 800)},
+                                      {'type': 'Pad', 'size': (640, 640)}],
+                    'train_dataloader': {'batch_size': 2, 'dataset': {'pipeline': []}},
+                    'val_dataloader': {'batch_size': 1},
+                    'test_dataloader': {'batch_size': 1},
+                    'val_evaluator': {'type': 'CocoMetric', 'ann_file': 'old'},
+                    'test_evaluator': {'type': 'CocoMetric', 'ann_file': 'old'},
+                })
+
+            def dump(self, path):
+                Path(path).write_text('fake')
+
+        record = {'names': ['tobacco'],
+                  'splits': {'train': {'ann_file': 'train.json'}, 'val': {'ann_file': 'val.json'}}}
+        with patch.dict(sys.modules, {'mmengine.config': SimpleNamespace(Config=FakeConfig)}):
+            cfg = mmdetection._training_config(
+                self.artifacts, record, self.root, TrainConfig(image_size=320), 0,
+                cmn.MODELS_REGESTRY['rtmdet-ins'])
+        self.assertEqual(cfg['custom_hooks'], [{'type': 'EMAHook'}])
+        self.assertEqual(cfg['default_hooks']['checkpoint']['save_best'], 'coco/segm_mAP')
+        self.assertTrue(cfg['train_pipeline'][1]['with_mask'])
+        self.assertEqual(cfg['test_pipeline'][0]['scale'], (320, 320))
+        self.assertEqual(cfg['test_pipeline'][1]['size'], (320, 320))
+        self.assertIsNone(cfg['model']['backbone']['init_cfg'])
+        self.assertEqual(cfg['val_evaluator']['ann_file'], 'val.json')
+        self.assertEqual(cfg['test_evaluator']['ann_file'], 'val.json')
+        self.assertEqual(cfg['val_dataloader']['dataset']['ann_file'], 'val.json')
+        self.assertEqual(cfg['test_dataloader']['dataset']['ann_file'], 'val.json')
+
+    def test_registry_exposes_new_mmdetection_variants(self):
+        for name in ('rtmdet', 'rtmdet-x', 'faster-rcnn', 'rtmdet-ins'):
+            spec = cmn.MODELS_REGESTRY[name]
+            self.assertEqual(spec.backend, 'mmdetection')
+            self.assertIsNone(spec.unavailable_reason('train'))
+            self.assertIs(get_backend(spec).__class__.__name__, 'MMDetectionBackend')
+        self.assertEqual(cmn.MODELS_REGESTRY['rtmdet-ins'].task, 'segment')
+
     def test_benchmark_worker_receives_and_verifies_run_config(self):
         self.enterContext(patch.dict(cmn.MODELS, dict.fromkeys(cmn.MODELS, False)))
         cmn.MODELS[self.spec.id] = True

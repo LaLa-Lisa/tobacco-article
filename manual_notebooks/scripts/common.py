@@ -43,8 +43,8 @@ MODELS = {
 
     # Альтернативные детекторы.
     "rtmdet-tiny": False,
-    "rtmdet": False,  # Отключено: для MMDetection реализован вариант rtmdet-tiny
-    "rtmdet-x": False,  # Отключено: для MMDetection реализован вариант rtmdet-tiny
+    "rtmdet": False,  # Не выбрано: реализован конкретный вариант rtmdet-s
+    "rtmdet-x": False,  # Не выбрано: реализован конкретный вариант rtmdet-x
     "rt-detr": False,
     "rt-detrv2": False,  # Отключено: нужна реализация вне трёх запланированных бэкендов
     "rt-detrv2-s": False,  # Отключено: нужна реализация вне трёх запланированных бэкендов
@@ -57,7 +57,7 @@ MODELS = {
     "rf-detr-n": False,
     "rf-detr-s": False,
     "rf-detr-l": False,
-    "faster-rcnn": False,  # Отключено: для MMDetection реализован вариант rtmdet-tiny
+    "faster-rcnn": False,  # Не выбрано: реализован вариант faster-rcnn_r50_fpn_1x
 
     # Сегментация экземпляров и семантическая сегментация.
     "yolov8-seg": False,
@@ -66,7 +66,7 @@ MODELS = {
     "yolo11n-seg": False,
     "yolo11m-seg": False,
     "yolo26-seg": False,
-    "rtmdet-ins": False,  # Отключено: для MMDetection реализован вариант rtmdet-tiny
+    "rtmdet-ins": False,  # Не выбрано: сегментация rtmdet-ins-tiny, нужны полигоны
     "rf-detr-seg": False,
     "rf-detr-seg-n": False,
     "rf-detr-seg-s": False,

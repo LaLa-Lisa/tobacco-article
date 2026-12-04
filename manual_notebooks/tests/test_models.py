@@ -75,10 +75,10 @@ class ModelsTest(unittest.TestCase):
 
     def test_unimplemented_factory(self):
         with self.assertRaises(NotImplementedError):
-            get_backend(cmn.MODELS_REGESTRY["rtmdet"])
+            get_backend(cmn.MODELS_REGESTRY["pidnet"])
 
     def test_inspection_explains_unavailable_selection(self):
-        self.selection("yolov8", "rtmdet", "pidnet")
+        self.selection("yolov8", "pidnet", "efficientvit")
         rows = weight.weight_status()
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(row["status"] != "Ready" for row in rows))
@@ -113,9 +113,9 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(list(cmn.ORIGINAL_WEIGHTS_DIR.iterdir()), [])
 
     def test_download_preflight_before_side_effects(self):
-        self.selection("yolov8n", "rtmdet")
+        self.selection("yolov8n", "pidnet")
         with patch("scripts.weight.get_backend") as factory:
-            with self.assertRaisesRegex(ValueError, "rtmdet"):
+            with self.assertRaisesRegex(ValueError, "pidnet"):
                 weight.download_weights()
             factory.assert_not_called()
 
@@ -252,12 +252,12 @@ class ModelsTest(unittest.TestCase):
                 self.backend.train(self.spec, self.artifacts, self.dataset(), TrainConfig())
 
     def test_batch_skips_inference_only_and_future_backends(self):
-        self.selection("mobilesam", "rtmdet", "yolov8", "yolov8n")
+        self.selection("mobilesam", "pidnet", "yolov8", "yolov8n")
         backend = Mock()
         backend.train.return_value = SimpleNamespace(directory=self.root)
         with patch("scripts.workflows.get_backend", return_value=backend), contextlib.redirect_stdout(io.StringIO()):
             result = workflows.train_models(self.dataset())
-        self.assertEqual(set(result.skipped), {"mobilesam", "rtmdet", "yolov8"})
+        self.assertEqual(set(result.skipped), {"mobilesam", "pidnet", "yolov8"})
         self.assertEqual(set(result.runs), {"yolov8n"})
         backend.train.assert_called_once()
 
