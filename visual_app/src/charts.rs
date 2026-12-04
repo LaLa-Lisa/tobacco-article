@@ -293,6 +293,453 @@ pub fn chart(
     bottom
 }
 
+/// Столбики по категориям: одна колонка на категорию, внутри — серии.
+///
+/// Отдельно от `chart`, потому что площадь под кривой для сравнения метрик
+/// почти единичных величин сливается в одно пятно; столбики читаются лучше.
+pub fn bar_chart(
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    categories: Vec<String>,
+    series: Vec<ChartSeries>,
+    x_title: impl Into<String>,
+    decimals: usize,
+    y_range: Option<(f64, f64)>,
+) -> Div {
+    let title = title.into();
+    let hint = hint.into();
+    let x_title = x_title.into();
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border());
+    if !title.is_empty() || !hint.is_empty() {
+        block = block.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(widgets::muted(title))
+                .child(widgets::faint(hint)),
+        );
+    }
+
+    let series: Vec<ChartSeries> = series
+        .into_iter()
+        .filter(|series| series.values.iter().any(|value| value.is_finite()))
+        .collect();
+    if categories.is_empty() || series.is_empty() {
+        return block.child(widgets::faint("Нет данных для графика"));
+    }
+    let (minimum, maximum) = bar_range(&series, y_range);
+
+    let mut legend = div().flex().items_center().gap_3().flex_wrap();
+    for line in &series {
+        let mut item = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(widgets::dot(line.color))
+            .child(widgets::faint(line.label.clone()));
+        legend = legend.child(item);
+    }
+
+    let mut bars: Vec<(f32, f32, f64, Rgba)> = Vec::new();
+    let geometry = bar_geometry(categories.len(), series.len());
+    for (series_index, line) in series.iter().enumerate() {
+        let Some(slots) = geometry.get(series_index) else {
+            continue;
+        };
+        for (category, (x, width)) in slots.iter().enumerate() {
+            let Some(value) = line.values.get(category) else {
+                continue;
+            };
+            if value.is_finite() {
+                bars.push((*x, *width, *value, line.color));
+            }
+        }
+    }
+
+    let canvas_bars = bars.clone();
+    let plot = div()
+        .flex_1()
+        .h(px(150.))
+        .rounded(px(6.))
+        .bg(theme::panel_soft())
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| -> Vec<(f32, f32, f64, Rgba)> {
+                    canvas_bars.clone()
+                },
+                move |bounds, bars, window, _cx| {
+                    for fraction in [0.0f32, 0.5, 1.0] {
+                        let y = bounds.bottom() - bounds.size.height * fraction;
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(bounds.left(), y),
+                                size: size(bounds.size.width, px(1.)),
+                            },
+                            theme::border(),
+                        ));
+                    }
+                    let span = (maximum - minimum).max(f64::EPSILON);
+                    for (x, width, value, color) in bars {
+                        if !value.is_finite() {
+                            continue;
+                        }
+                        let fraction =
+                            (((value - minimum) / span).clamp(0.0, 1.0)) as f32;
+                        let left = bounds.left() + bounds.size.width * x;
+                        let bar_width = bounds.size.width * width;
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(
+                                    left,
+                                    bounds.bottom() - bounds.size.height * fraction,
+                                ),
+                                size: size(bar_width, bounds.size.height * fraction),
+                            },
+                            with_alpha(color, 0.85),
+                        ));
+                    }
+                },
+            )
+            .w_full()
+            .h(px(150.)),
+        );
+
+    let mut bottom = block
+        .child(legend)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .items_end()
+                        .w(px(48.))
+                        .h(px(150.))
+                        .child(widgets::faint(format_number(maximum, decimals)))
+                        .child(widgets::faint(format_number(
+                            (minimum + maximum) / 2.0,
+                            decimals,
+                        )))
+                        .child(widgets::faint(format_number(minimum, decimals))),
+                )
+                .child(plot),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().w(px(48.)))
+                .child({
+                    let mut labels = div().flex().flex_1().items_center();
+                    if categories.len() <= 6 {
+                        for category in &categories {
+                            labels = labels.child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .child(widgets::faint(category.clone())),
+                            );
+                        }
+                    } else {
+                        labels = labels.justify_between()
+                            .child(widgets::faint(categories.first().cloned().unwrap_or_default()))
+                            .child(widgets::faint(
+                                categories
+                                    .get(categories.len() / 2)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            ))
+                            .child(widgets::faint(categories.last().cloned().unwrap_or_default()));
+                    }
+                    labels
+                }),
+        );
+    bottom = bottom.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(widgets::faint(format!("ось X · {x_title}"))),
+    );
+    bottom
+}
+
+/// Доли ширины для столбиков: `categories × series` пар (начало, ширина).
+pub fn bar_geometry(categories: usize, series: usize) -> Vec<Vec<(f32, f32)>> {
+    if categories == 0 || series == 0 {
+        return Vec::new();
+    }
+    let group = 1.0 / categories as f32;
+    let slot = group * 0.78 / series as f32;
+    let offset = (group - slot * series as f32) / 2.0;
+    (0..series)
+        .map(|series_index| {
+            (0..categories)
+                .map(|category| {
+                    (
+                        category as f32 * group + offset + series_index as f32 * slot,
+                        slot,
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Диапазон оси Y для столбиков: явные границы или 0…максимум с запасом.
+pub fn bar_range(series: &[ChartSeries], range: Option<(f64, f64)>) -> (f64, f64) {
+    if let Some((low, high)) = range {
+        if high > low {
+            return (low, high);
+        }
+    }
+    let mut maximum: f64 = 0.0;
+    for line in series {
+        for value in &line.values {
+            if value.is_finite() {
+                maximum = maximum.max(*value);
+            }
+        }
+    }
+    if maximum <= 0.0 {
+        (0.0, 1.0)
+    } else {
+        (0.0, maximum * 1.15)
+    }
+}
+
+/// Точка диаграммы рассеяния: две величины и подпись (например, модель).
+#[derive(Clone, Debug)]
+pub struct ScatterPoint {
+    pub x: f64,
+    pub y: f64,
+    pub label: String,
+}
+
+/// Диаграмма рассеяния: точки на плоскости и список подписей под ней.
+///
+/// Используется для компромисса «качество — задержка»: одна точка на модель,
+/// подписи перечислены под графиком, потому что текст поверх canvas не рисуется.
+pub fn scatter_chart(
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    points: Vec<ScatterPoint>,
+    x_title: impl Into<String>,
+    y_title: impl Into<String>,
+    decimals: usize,
+    y_range: Option<(f64, f64)>,
+) -> Div {
+    let title = title.into();
+    let hint = hint.into();
+    let x_title = x_title.into();
+    let y_title = y_title.into();
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border());
+    if !title.is_empty() || !hint.is_empty() {
+        block = block.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(widgets::muted(title))
+                .child(widgets::faint(hint)),
+        );
+    }
+
+    let points: Vec<ScatterPoint> = points
+        .into_iter()
+        .filter(|point| point.x.is_finite() && point.y.is_finite())
+        .collect();
+    if points.is_empty() {
+        return block.child(widgets::faint("Нет данных для графика"));
+    }
+    let (x_min, x_max) = scatter_range(points.iter().map(|point| point.x));
+    let (y_min, y_max) = y_range
+        .filter(|(low, high)| high > low)
+        .unwrap_or_else(|| scatter_range(points.iter().map(|point| point.y)));
+    let normalized = normalized_scatter(&points, x_min, x_max, y_min, y_max);
+
+    let drawable = normalized.clone();
+    let plot = div()
+        .flex_1()
+        .h(px(150.))
+        .rounded(px(6.))
+        .bg(theme::panel_soft())
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| -> Vec<(f32, f32)> { drawable.clone() },
+                move |bounds, dots, window, _cx| {
+                    for fraction in [0.0f32, 0.5, 1.0] {
+                        let y = bounds.bottom() - bounds.size.height * fraction;
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(bounds.left(), y),
+                                size: size(bounds.size.width, px(1.)),
+                            },
+                            theme::border(),
+                        ));
+                    }
+                    for (x, y) in dots {
+                        let center = point(
+                            bounds.left() + bounds.size.width * x,
+                            bounds.bottom() - bounds.size.height * y,
+                        );
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(center.x - px(3.), center.y - px(3.)),
+                                size: size(px(6.), px(6.)),
+                            },
+                            theme::accent(),
+                        ));
+                    }
+                },
+            )
+            .w_full()
+            .h(px(150.)),
+        );
+
+    let mut legend = div().flex().flex_wrap().gap_2();
+    for point in &points {
+        legend = legend.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(widgets::dot(theme::accent()))
+                .child(widgets::faint(point.label.clone()))
+                .child(widgets::muted(format!(
+                    "{} · {}",
+                    format_number(point.x, decimals),
+                    format_number(point.y, decimals)
+                ))),
+        );
+    }
+
+    block
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .items_end()
+                        .w(px(48.))
+                        .h(px(150.))
+                        .child(widgets::faint(format_number(y_max, decimals)))
+                        .child(widgets::faint(format_number(
+                            (y_min + y_max) / 2.0,
+                            decimals,
+                        )))
+                        .child(widgets::faint(format_number(y_min, decimals))),
+                )
+                .child(plot),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_none().w(px(48.)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .child(widgets::faint(format_number(x_min, decimals)))
+                        .child(widgets::faint(format_number(
+                            (x_min + x_max) / 2.0,
+                            decimals,
+                        )))
+                        .child(widgets::faint(format_number(x_max, decimals))),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(widgets::faint(format!("ось X · {x_title}")))
+                .child(widgets::faint(format!("ось Y · {y_title}"))),
+        )
+        .child(legend)
+}
+
+/// Диапазон оси для рассеяния: неотрицательные величины начинаются от нуля.
+pub fn scatter_range(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let mut minimum = f64::INFINITY;
+    let mut maximum = f64::NEG_INFINITY;
+    for value in values.filter(|value| value.is_finite()) {
+        minimum = minimum.min(value);
+        maximum = maximum.max(value);
+    }
+    if !minimum.is_finite() || !maximum.is_finite() {
+        return (0.0, 1.0);
+    }
+    let minimum = if minimum >= 0.0 { 0.0 } else { minimum };
+    if maximum <= minimum {
+        return (minimum, minimum + 1.0);
+    }
+    let padding = (maximum - minimum) * 0.12;
+    let low = if minimum == 0.0 { 0.0 } else { minimum - padding };
+    (low, maximum + padding)
+}
+
+/// Координаты точек в долях области графика.
+pub fn normalized_scatter(
+    points: &[ScatterPoint],
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+) -> Vec<(f32, f32)> {
+    let x_span = x_max - x_min;
+    let y_span = y_max - y_min;
+    if !(x_span > 0.0) || !(y_span > 0.0) {
+        return Vec::new();
+    }
+    points
+        .iter()
+        .filter(|point| point.x.is_finite() && point.y.is_finite())
+        .map(|point| {
+            (
+                ((point.x - x_min) / x_span).clamp(0.0, 1.0) as f32,
+                ((point.y - y_min) / y_span).clamp(0.0, 1.0) as f32,
+            )
+        })
+        .collect()
+}
+
 /// Диапазон оси Y: от нуля до максимума с небольшим запасом сверху.
 pub fn axis_range(series: &[ChartSeries]) -> (f64, f64) {
     let mut minimum = f64::INFINITY;
@@ -344,11 +791,13 @@ fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
 }
 
-/// Короткое число для подписей оси и легенды.
+/// Короткое число для подписей оси и легенды; знак сохраняется.
 pub fn format_number(value: f64, decimals: usize) -> String {
-    let value = value.abs();
-    if value >= 1000.0 {
-        format!("{:.0}", value)
+    if !value.is_finite() {
+        return "—".into();
+    }
+    if value.abs() >= 1000.0 {
+        format!("{value:.0}")
     } else if decimals == 0 {
         format!("{value:.0}")
     } else {
@@ -425,5 +874,57 @@ mod tests {
     fn custom_axis_keeps_its_title_and_labels() {
         let axis = ChartXAxis::labelled("замер", vec!["09:41".into(), "10:15".into(), "11:30".into()]);
         assert_eq!(axis.ticks(3), ["09:41", "10:15", "11:30"]);
+    }
+
+    #[test]
+    fn scatter_range_pads_or_pins_to_zero() {
+        let (low, high) = scatter_range([1.5, 4.0, 9.0].into_iter());
+        assert_eq!(low, 0.0);
+        assert!(high > 9.0);
+        let (low, _) = scatter_range([-3.0, 4.0].into_iter());
+        assert!(low < -3.0);
+        assert_eq!(scatter_range(std::iter::empty()), (0.0, 1.0));
+    }
+
+    #[test]
+    fn bar_geometry_covers_groups_without_overlap() {
+        let geometry = bar_geometry(3, 2);
+        assert_eq!(geometry.len(), 2);
+        assert_eq!(geometry[0].len(), 3);
+        let first = geometry[0][0];
+        let second = geometry[1][0];
+        assert!(first.0 >= 0.0 && second.0 > first.0);
+        assert!((first.1 - second.1).abs() < 1e-6);
+        let third = geometry[1][2];
+        assert!(third.0 + third.1 <= 1.0 + 1e-6);
+    }
+
+    #[test]
+    fn bar_range_prefers_explicit_bounds_and_zeroes_baseline() {
+        let series = vec![ChartSeries::new("метрика", theme::accent(), vec![0.9, 0.5])];
+        assert_eq!(bar_range(&series, Some((0.0, 1.0))), (0.0, 1.0));
+        let (low, high) = bar_range(&series, None);
+        assert_eq!(low, 0.0);
+        assert!(high > 0.9);
+        assert_eq!(bar_range(&series, None), (0.0, 0.9 * 1.15));
+    }
+
+    #[test]
+    fn scatter_points_are_normalised_and_clamped() {
+        let points = vec![
+            ScatterPoint {
+                x: 0.0,
+                y: 0.5,
+                label: "a".into(),
+            },
+            ScatterPoint {
+                x: 10.0,
+                y: f64::NAN,
+                label: "b".into(),
+            },
+        ];
+        let normalized = normalized_scatter(&points, 0.0, 10.0, 0.0, 1.0);
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0], (0.0, 0.5));
     }
 }
