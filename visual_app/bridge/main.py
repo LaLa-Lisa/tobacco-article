@@ -62,8 +62,11 @@ def _finite(value) -> float | None:
 
 
 def _metric_score(key: str, task: str) -> int | None:
-    """Приоритет метрик: mAP50-95 важнее mAP50, маски — для сегментации."""
+    """Приоритет метрик: mAP50-95 важнее mAP50, маски — для сегментации, mIoU — для семантики."""
     low = key.lower()
+    if task == "semantic" and "miou" in low:
+        # Семантическая модель оценивается по пикселям: mIoU — основная метрика.
+        return 50
     if "map" not in low:
         return None
     if "50-95" in low or "50_95" in low or low.rstrip(".) ").endswith("map"):
@@ -88,6 +91,8 @@ def _metric_score(key: str, task: str) -> int | None:
 
 def _metric_label(key: str) -> str:
     low = key.lower()
+    if "miou" in low:
+        return "mIoU"
     mask = "(m)" in low or "segm" in low or "mask" in low
     if "50-95" in low or "50_95" in low:
         base = "mAP50-95"
@@ -209,6 +214,10 @@ def _display_metrics(metrics) -> dict:
         low = str(key).lower()
         if "map" in low:
             label = _metric_label(str(key))
+        elif "miou" in low:
+            label = "mIoU"
+        elif "pixel_acc" in low:
+            label = "pixel acc"
         elif "precision" in low:
             label = "precision"
         elif "recall" in low:

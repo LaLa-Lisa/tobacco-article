@@ -49,11 +49,38 @@ MMDetection поддерживает детектор `rtmdet-tiny`.
 варианта пропускаются с указанием причины. Некорректный датасет или непредвиденная
 ошибка обучения останавливают выполнение; завершённые запуски остаются на диске.
 
-`DatasetSpec` задаёт YAML датасета YOLO и задачу (`detect` или `segment`).
+`DatasetSpec` задаёт YAML датасета YOLO и задачу (`detect`, `segment` или `semantic`).
 Ultralytics проверяет датасет при обучении; RF-DETR предварительно готовит структуру каталогов. Текущий датасет содержит разметку для детекции; для сегментации нужны
 полигоны. Пути разрешаются по правилам Ultralytics: предпочтительны абсолютный
 путь к датасету и абсолютные пути в файлах выборок. Пути с `./` отсчитываются
 от каталога файла выборки.
+
+### Семантическая сегментация табака
+
+Задача `semantic` использует не YOLO-полигоны, а PNG-маски датасета
+(`semantic_masks/`, `masks/` или `gt_masks/`). Обучение ограничено табаком:
+адаптер Ultralytics вызывает `scripts.semantic_dataset.stage_semantic_dataset`,
+которая пишет `<run>/semantic.yaml` с `masks_dir`, `nc: 1`, `names: {0: tobacco}`
+и `label_mapping`, где значение табака становится 1, а weed и любые другие
+значения масок — 255 (`ignore`). Исходный `data.yaml` и маски не изменяются.
+Значение табака берётся из `annotations/instances.json` (категория `tobacco`),
+а если файла нет — из соглашения датасета (1). Разметка и подготовка описаны
+в `manifest.json` запуска (`semantic`).
+
+```python
+from scripts.backends import get_backend
+from scripts.contracts import DatasetSpec, TrainConfig
+
+spec = cmn.MODELS_REGESTRY["yolo26n-sem"]
+backend = get_backend(spec)
+run = backend.train(spec, backend.download(spec),
+                    DatasetSpec(cmn.DATA_YAML, "semantic"), TrainConfig(device="cuda:0"))
+```
+
+Метрики такого запуска — `metrics/mIoU` и `metrics/pixel_acc`; `visual_app`
+показывает mIoU. Модели `yolo26n-sem` и `yolo26s-sem` заявлены только для
+скачивания и обучения: предсказание семантической карты в общий `Prediction`
+пока не переведено.
 
 Каждый запуск сохраняет лучшие и последние веса и файл `manifest.json`.
 Он содержит метаданные модели, хеш исходных весов, версию Ultralytics,

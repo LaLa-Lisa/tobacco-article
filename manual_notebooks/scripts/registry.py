@@ -49,6 +49,14 @@ MODELS_REGESTRY["rtmdet-tiny"] = ModelSpec(
     "rtmdet-tiny", "mmdetection", "detect", "rtmdet_tiny_8xb32-300e_coco",
     "rtmdet_tiny_8xb32-300e_coco_20220902_112414-78e30dcc.pth", FULL)
 
+# Семантическая сегментация табака: обучение идёт по PNG-маскам датасета
+# (в масках остаётся только табак, weed переводится в ignore). Инференс
+# семантических моделей в visual_app не реализован, поэтому операция predict
+# не заявлена: такие модели доступны только для скачивания и обучения.
+for name, checkpoint in (("yolo26n-sem", "yolo26n-sem.pt"), ("yolo26s-sem", "yolo26s-sem.pt")):
+    MODELS_REGESTRY[name] = ModelSpec(name, "ultralytics", "semantic", "YOLO", checkpoint,
+                                      frozenset({"download", "train"}))
+
 _add("rtmdet rtmdet-x faster-rcnn", backend="mmdetection", constructor=None,
      operations=frozenset(), note="Disabled: this MMDetection variant is not implemented")
 _add("rtmdet-ins", backend="mmdetection", task="segment", constructor=None,

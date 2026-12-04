@@ -104,7 +104,20 @@ class UltralyticsBackend:
         run_name = f"{spec.id}-{stamp}-{uuid4().hex[:8]}"
         directory = cmn.RUNS_DIR / run_name
         directory.mkdir(parents=True, exist_ok=False)
-        args = dict(options, data=str(Path(dataset.yaml).resolve()), epochs=config.epochs,
+        # Семантическая сегментация учится по PNG-маскам, а не по YOLO-разметке:
+        # производный YAML ограничивает цель табаком и переводит weed в ignore.
+        semantic = None
+        data_yaml = Path(dataset.yaml).resolve()
+        if spec.task == "semantic":
+            from ..semantic_dataset import stage_semantic_dataset
+            try:
+                semantic = stage_semantic_dataset(data_yaml, directory)
+            except Exception:
+                # Неудачная подготовка датасета — не запуск: пустой каталог не нужен.
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
+            data_yaml = semantic.yaml
+        args = dict(options, data=str(data_yaml), epochs=config.epochs,
                     imgsz=config.image_size, batch=config.batch, device=config.device, seed=config.seed,
                     project=str(cmn.RUNS_DIR.resolve()), name=run_name, exist_ok=True, save=True)
         manifest = directory / "manifest.json"
@@ -112,7 +125,10 @@ class UltralyticsBackend:
             checkpoint_hash = hashlib.file_digest(source, "sha256").hexdigest()
         record = {"status": "running", "initial_checkpoint_sha256": checkpoint_hash, "model": asdict(spec), "initial_checkpoint": initial.checkpoint,
                   "ultralytics_version": _provider().__version__, "requested_config": args,
-                  "dataset": {"yaml": str(Path(dataset.yaml).resolve()), "task": dataset.task}}
+                  "dataset": {"yaml": str(Path(dataset.yaml).resolve()),
+                              "task": spec.task if semantic is not None else dataset.task}}
+        if semantic is not None:
+            record["semantic"] = semantic.provenance()
 
         def persist():
             manifest.write_text(json.dumps(_jsonable(record), indent=2) + "\n")

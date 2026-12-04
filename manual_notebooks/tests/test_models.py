@@ -12,6 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import yaml
+from PIL import Image
+
 from scripts import common as cmn, weight, workflows
 from scripts.backends import get_backend
 from scripts.backends.ultralytics import UltralyticsBackend, UltralyticsPredictor, normalize_result
@@ -59,7 +62,7 @@ class ModelsTest(unittest.TestCase):
 
     def test_catalog_coverage_and_mapping(self):
         validate_registry(cmn.MODELS)
-        self.assertEqual(len(cmn.MODELS), 61)
+        self.assertEqual(len(cmn.MODELS), 63)
         self.assertEqual(cmn.MODELS_REGESTRY["yolov12n"].checkpoint, "yolo12n.pt")
         self.assertEqual(cmn.MODELS_REGESTRY["sam2-hiera-b-plus"].checkpoint, "sam2_b.pt")
         self.assertIsNotNone(cmn.MODELS_REGESTRY["yolov8"].unavailable_reason("download"))
@@ -169,6 +172,67 @@ class ModelsTest(unittest.TestCase):
         self.assertIn("effective_config", record)
         self.assertEqual((cmn.TRAINED_WEIGHTS_DIR / "yolov8n.pt").read_bytes(), b"best")
         self.assertTrue(first.last_artifacts.checkpoint.is_file())
+
+    def semantic_dataset(self):
+        """Маски 0/1/2 и метаданные COCO, как в tobacco_migrated."""
+        dataset = self.root / "dataset"
+        images, masks = dataset / "images", dataset / "semantic_masks"
+        images.mkdir(parents=True)
+        masks.mkdir(parents=True)
+        lines = []
+        for index, value in enumerate((1, 2)):
+            stem = f"image{index}"
+            (images / f"{stem}.png").write_bytes(b"image")
+            mask = Image.new("L", (2, 1))
+            mask.putdata([value, 0])
+            mask.save(masks / f"{stem}.png")
+            lines.append(f"./images/{stem}.png")
+        (dataset / "train.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (dataset / "val.txt").write_text(lines[0] + "\n", encoding="utf-8")
+        categories = dataset / "annotations"
+        categories.mkdir()
+        (categories / "instances.json").write_text(json.dumps({"categories": [
+            {"id": 1, "name": "tobacco"}, {"id": 2, "name": "weed"}]}), encoding="utf-8")
+        path = dataset / "data.yaml"
+        path.write_text(f"path: {dataset}\ntrain: train.txt\nval: val.txt\nnames:\n  0: tobacco\n",
+                        encoding="utf-8")
+        return DatasetSpec(path, "semantic")
+
+    def test_semantic_training_stages_tobacco_only_yaml(self):
+        spec = cmn.MODELS_REGESTRY["yolo26n-sem"]
+        model = self.fake_trainer()
+        model.task = "semantic"
+        model.task_map = {"semantic": {"trainer": object}}
+        with patch("scripts.backends.ultralytics._construct", return_value=model), \
+                patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
+            run = self.backend.train(spec, self.artifacts, self.semantic_dataset(), TrainConfig(epochs=1))
+        staged = Path(model.train.call_args.kwargs["data"])
+        self.assertEqual(staged.parent, run.directory)
+        payload = yaml.safe_load(staged.read_text(encoding="utf-8"))
+        self.assertEqual(payload["masks_dir"], "semantic_masks")
+        self.assertEqual(payload["label_mapping"], {0: 0, 1: 1, 2: 255})
+        record = json.loads(run.manifest.read_text())
+        self.assertEqual(record["semantic"]["class"]["name"], "tobacco")
+        self.assertEqual(record["semantic"]["ignored_values"], [2])
+        self.assertEqual(record["dataset"]["task"], "semantic")
+
+    def test_semantic_models_are_training_only(self):
+        spec = cmn.MODELS_REGESTRY["yolo26n-sem"]
+        self.assertIsNone(spec.unavailable_reason("train"))
+        with self.assertRaisesRegex(ValueError, "predict"):
+            self.backend.load(spec, ModelArtifacts(self.weights), "cpu")
+
+    def test_semantic_staging_failure_leaves_no_run_directory(self):
+        spec = cmn.MODELS_REGESTRY["yolo26n-sem"]
+        model = self.fake_trainer()
+        model.task = "semantic"
+        model.task_map = {"semantic": {"trainer": object}}
+        with patch("scripts.backends.ultralytics._construct", return_value=model), \
+                patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
+            with self.assertRaisesRegex(FileNotFoundError, "масок"):
+                self.backend.train(spec, self.artifacts, self.dataset(task="semantic"), TrainConfig(epochs=1))
+        self.assertEqual(list(cmn.RUNS_DIR.glob("*")), [])
+        model.train.assert_not_called()
 
     def test_training_failure_manifest(self):
         with patch("scripts.backends.ultralytics._construct", return_value=self.fake_trainer(fail=True)), patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):

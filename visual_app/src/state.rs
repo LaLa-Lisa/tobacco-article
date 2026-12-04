@@ -29,7 +29,7 @@ impl Page {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Models => "Доступные детекторы из реестра MODELS_REGESTRY",
+            Page::Models => "Доступные модели из реестра MODELS_REGESTRY",
             Page::Dataset => "Просмотр изображений датасета, боксов и масок",
             Page::Training => "Очередь обучения выбранных моделей",
             Page::Fps => "Измерение FPS и задержки выбранных моделей",
@@ -391,7 +391,7 @@ impl ModelInfo {
             "detect" => "детекция".to_string(),
             "segment" => "сегментация".to_string(),
             "prompt_segment" => "SAM".to_string(),
-            "semantic" => "semantic".to_string(),
+            "semantic" => "семантика".to_string(),
             other => other.to_string(),
         }
     }

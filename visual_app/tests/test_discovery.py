@@ -45,6 +45,17 @@ class MetricPickerTests(unittest.TestCase):
         metrics = {"metrics/mAP50-95(B)": 0.2, "metrics/mAP50-95(M)": 0.12}
         self.assertEqual(main._pick_metric(metrics, "segment"), ("mAP50-95(M)", 0.12))
 
+    def test_semantic_uses_miou_instead_of_map(self) -> None:
+        metrics = {"metrics/mIoU": 0.71, "metrics/pixel_acc": 0.93, "fitness": 0.71}
+        self.assertEqual(main._pick_metric(metrics, "semantic"), ("mIoU", 0.71))
+        self.assertIsNone(main._pick_metric(metrics, "detect"))
+
+    def test_semantic_metrics_are_displayed(self) -> None:
+        metrics = {"metrics/mIoU": 0.71, "metrics/pixel_acc": 0.93, "fitness": 0.71}
+        displayed = main._display_metrics(metrics)
+        self.assertEqual(displayed["mIoU"], 0.71)
+        self.assertEqual(displayed["pixel acc"], 0.93)
+
     def test_rfdetr_key_names_are_understood(self) -> None:
         metrics = {"val/ema_mAP_50_95": 0.31, "val/mAP_50_95": 0.3}
         self.assertEqual(main._pick_metric(metrics, "detect"), ("mAP50-95", 0.3))

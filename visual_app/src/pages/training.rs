@@ -10,15 +10,17 @@ use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
 pub fn training_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let models = app.selected_models();
+    let semantic = models.iter().filter(|model| model.task == "semantic").count();
     let page = div()
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .gap_3()
-        .child(settings_bar(app, cx));
+        .child(settings_bar(app, cx))
+        .when(semantic > 0, |page| page.child(semantic_hint(semantic)));
 
-    let models = app.selected_models();
     if models.is_empty() {
         return page.child(empty_selection(cx, Action::Train));
     }
@@ -36,6 +38,26 @@ pub fn training_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
         list = list.child(job_row(app, Action::Train, model, cx));
     }
     container.child(list)
+}
+
+/// Пояснение к семантическим моделям: цель обучения — только табак.
+fn semantic_hint(models: usize) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(8.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border())
+        .child(widgets::dot(theme::violet()))
+        .child(
+            div().flex_1().min_w_0().child(widgets::muted(format!(
+                "Семантика ({models}): табак (1) по semantic_masks → класс 0, weed (2) → ignore"
+            ))),
+        )
 }
 
 fn settings_bar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
