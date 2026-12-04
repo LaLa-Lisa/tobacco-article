@@ -13,12 +13,13 @@ use serde_json::Value;
 
 use crate::bridge::{self, AppEvent, BridgeEvent};
 use crate::dataset::{
-    self, Browser, DatasetData, GALLERY_COLUMNS, LoadState, PreviewImage, PreviewKey, PreviewSlot,
+    self, Browser, DatasetData, DatasetImage, GALLERY_COLUMNS, LoadState, PreviewImage, PreviewKey,
+    PreviewOptions, PreviewSlot, PREVIEW_MAX_SIDE,
 };
 use crate::pages::{dataset_page, fps_page, model_detail_page, models_page, training_page};
 use crate::state::{
     Action, DeviceCatalog, DeviceState, Discovery, DiscoveryState, JobState, ModelInfo, Page,
-    Phase, Settings,
+    Phase, PredictionSummary, Settings,
 };
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
@@ -26,23 +27,36 @@ use crate::widgets::{self, ButtonKind};
 /// Запущенный процесс моста; удерживается, чтобы задачу можно было прервать.
 pub struct Running {
     pub key: String,
+    /// Поколение процесса: ответы остановленного процесса не должны менять
+    /// состояние новой задачи с тем же ключом.
+    pub token: u64,
     pub child: Arc<Mutex<std::process::Child>>,
 }
 
-/// Открытая страница модели: выбранный запуск и подготовленный кадр инференса.
+/// Открытая страница модели: выбранный запуск и кадр предпросмотра.
 pub struct ModelDetail {
     pub model_id: String,
     /// Имя выбранного запуска обучения; `None` — самый новый.
     pub run: Option<String>,
-    /// Готовый аннотированный кадр последнего инференса этой модели.
-    pub preview: Option<DetailPreview>,
-    /// Поколение загрузки кадра: старые ответы фонового потока отбрасываются.
-    pub preview_epoch: u64,
+    /// Кадр текущей выборки; `None` — произвольный файл из настроек.
+    pub selected: Option<PathBuf>,
+    /// Показанный кадр с обучающей разметкой и слоем предсказаний.
+    pub frame: Option<DetailFrame>,
+    /// Поколение загрузки базового кадра.
+    pub frame_epoch: u64,
+    /// Последний результат инференса для выбранного кадра.
+    pub prediction: Option<PredictionSummary>,
+    pub prediction_error: Option<String>,
+    /// Для какого кадра уже запускался автоматический инференс.
+    pub predict_attempted: Option<PathBuf>,
+    pub auto_predict: bool,
 }
 
-pub struct DetailPreview {
-    pub path: String,
-    pub slot: PreviewSlot,
+pub struct DetailFrame {
+    pub path: PathBuf,
+    /// Слои разметки, с которыми собран базовый кадр.
+    pub options: PreviewOptions,
+    pub base: PreviewSlot,
 }
 
 pub struct VisualApp {
@@ -68,6 +82,8 @@ pub struct VisualApp {
     pub detail: Option<ModelDetail>,
     dataset_generation: u64,
     preview_epoch: u64,
+    /// Поколение процессов моста: каждому запуску достаётся свой номер.
+    next_token: u64,
     events: mpsc::Receiver<AppEvent>,
     sender: mpsc::Sender<AppEvent>,
 }
@@ -96,6 +112,7 @@ impl VisualApp {
             detail: None,
             dataset_generation: 0,
             preview_epoch: 0,
+            next_token: 1,
             events,
             sender,
         };
@@ -130,8 +147,8 @@ impl VisualApp {
             }
         }
         self.sync_gallery_previews(cx);
-        self.sync_inference_preview(cx);
-        if self.page == Page::Dataset && self.browser.scroll_changed() {
+        self.sync_detail_state(cx);
+        if (self.page == Page::Dataset || self.detail.is_some()) && self.browser.scroll_changed() {
             changed = true;
         }
         if changed {
@@ -159,18 +176,23 @@ impl VisualApp {
                 true
             }
             AppEvent::Devices(result) => self.apply_devices(result, cx),
-            AppEvent::Job { key, event } => self.handle_job_event(&key, event, cx),
+            AppEvent::Job {
+                key,
+                token,
+                event,
+            } => self.handle_job_event(&key, token, event, cx),
             AppEvent::Dataset { token, result } => self.handle_dataset(token, result, cx),
             AppEvent::GalleryPreview {
                 epoch,
                 key,
                 result,
             } => self.handle_gallery_preview(epoch, key, result, cx),
-            AppEvent::InferencePreview {
+            AppEvent::DetailFrame {
                 epoch,
                 path,
+                options,
                 result,
-            } => self.handle_inference_preview(epoch, path, result, cx),
+            } => self.handle_detail_frame(epoch, path, options, result, cx),
         }
     }
 
@@ -265,11 +287,37 @@ impl VisualApp {
     fn handle_job_event(
         &mut self,
         key: &str,
+        token: u64,
         event: BridgeEvent,
         cx: &mut Context<Self>,
     ) -> bool {
+        // События остановленного процесса приходят и после запуска новой задачи
+        // с тем же ключом: их нельзя применять к чужому состоянию. Код возврата
+        // всё равно освобождает место в очереди, даже если задача уже заменена.
+        let exited = matches!(event, BridgeEvent::Exited(_));
+        if exited
+            && self
+                .running
+                .as_ref()
+                .map(|running| running.token == token)
+                .unwrap_or(false)
+        {
+            self.running = None;
+        }
+        match self.jobs.get(key) {
+            Some(job) if job.token == token => {}
+            _ => {
+                if exited {
+                    self.start_next();
+                }
+                return false;
+            }
+        }
         let mut finished_key = None;
         let mut weights_changed = false;
+        let mut prediction_result = None;
+        let mut prediction_error = None;
+        let action = self.jobs.get(key).map(|job| job.action);
         if let Some(job) = self.jobs.get_mut(key) {
             match event {
                 BridgeEvent::Ready => {}
@@ -296,6 +344,9 @@ impl VisualApp {
                     job.indeterminate = false;
                     job.eta = None;
                     job.stage = "Готово".into();
+                    if job.action == Action::Predict {
+                        prediction_result = Some(result.clone());
+                    }
                     job.result = Some(result);
                     job.finished = Some(Instant::now());
                 }
@@ -303,6 +354,9 @@ impl VisualApp {
                     job.phase = Phase::Failed;
                     job.indeterminate = false;
                     job.eta = None;
+                    if job.action == Action::Predict {
+                        prediction_error = Some(message.clone());
+                    }
                     job.error = Some(message);
                     job.finished = Some(Instant::now());
                 }
@@ -313,11 +367,24 @@ impl VisualApp {
                     }
                 }
                 BridgeEvent::Exited(code) => {
-                    // Процесс завершён — состояние весов на диске окончательное,
-                    // независимо от того, чем закончилась задача.
-                    weights_changed = true;
+                    // Инференс не меняет веса, поэтому реестр перечитывается
+                    // только после обучения, замера или скачивания весов —
+                    // иначе каждый клик по кадру запускал бы discovery заново.
+                    let downloaded = job
+                        .result
+                        .as_ref()
+                        .and_then(|result| result.get("weights_kind"))
+                        .and_then(Value::as_str)
+                        == Some("downloaded");
+                    weights_changed =
+                        matches!(action, Some(Action::Train | Action::Fps)) || downloaded;
                     job.eta = None;
-                    if self.running.as_ref().map(|running| running.key.as_str()) == Some(key) {
+                    if self
+                        .running
+                        .as_ref()
+                        .map(|running| running.key.as_str() == key && running.token == token)
+                        .unwrap_or(false)
+                    {
                         self.running = None;
                     }
                     if job.phase.is_active() {
@@ -338,6 +405,12 @@ impl VisualApp {
                     finished_key = Some(key.to_string());
                 }
             }
+        }
+        if let Some(result) = prediction_result {
+            self.apply_prediction(result, cx);
+        }
+        if let Some(message) = prediction_error {
+            self.apply_prediction_error(message, cx);
         }
         if weights_changed {
             // Отметки «весов нет / веса есть / обучена» берутся из реестра,
@@ -394,6 +467,27 @@ impl VisualApp {
         match result {
             Ok(data) => {
                 self.browser.set_data(data);
+                if self.detail.is_some() {
+                    // После смены датасета выбранный кадр мог исчезнуть.
+                    let selected = self.detail.as_ref().and_then(|detail| detail.selected.clone());
+                    let present = selected
+                        .as_ref()
+                        .map(|path| {
+                            self.browser
+                                .split()
+                                .map(|split| split.images.iter().any(|item| item.image == *path))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if selected.is_some() && !present {
+                        if let Some(detail) = self.detail.as_mut() {
+                            detail.selected = None;
+                            detail.predict_attempted = None;
+                        }
+                        self.reset_detail_frame(cx);
+                    }
+                    self.ensure_detail_selection(cx);
+                }
                 self.sync_gallery_previews(cx);
             }
             Err(message) => self.browser.fail(message),
@@ -410,6 +504,9 @@ impl VisualApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if epoch != self.preview_epoch {
+            if let Ok(preview) = result {
+                cx.drop_image(preview.image, None);
+            }
             return false;
         }
         match result {
@@ -426,97 +523,298 @@ impl VisualApp {
         }
     }
 
-    /// Путь к аннотированному кадру последнего инференса открытой модели.
-    fn inference_preview_path(&self) -> Option<String> {
-        let detail = self.detail.as_ref()?;
-        let job = self.job(Action::Predict, &detail.model_id)?;
-        let result = job.result.as_ref()?;
-        result
-            .get("annotated")
-            .and_then(Value::as_str)
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
+    // --- страница просмотра модели ---
+
+    fn drop_frame(frame: DetailFrame, cx: &mut Context<Self>) {
+        if let PreviewSlot::Ready { image, .. } = frame.base {
+            cx.drop_image(image, None);
+        }
     }
 
-    /// Загружает аннотированный кадр, когда инференс вернул новый файл.
-    fn sync_inference_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.inference_preview_path() else {
+    fn drop_preview(result: Result<PreviewImage, String>, cx: &mut Context<Self>) {
+        if let Ok(preview) = result {
+            cx.drop_image(preview.image, None);
+        }
+    }
+
+    /// Сбрасывает выбранный кадр и всё, что к нему относится.
+    fn reset_detail_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        let already = self
+        detail.frame_epoch = detail.frame_epoch.wrapping_add(1);
+        detail.prediction = None;
+        detail.prediction_error = None;
+        if let Some(frame) = detail.frame.take() {
+            Self::drop_frame(frame, cx);
+        }
+    }
+
+    /// Выбирает кадр из текущей выборки: предпросмотр и автоинференс.
+    pub fn select_detail_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self
             .detail
             .as_ref()
-            .and_then(|detail| detail.preview.as_ref())
-            .map(|preview| preview.path == path)
-            .unwrap_or(false);
-        if already {
+            .map(|detail| detail.selected.as_deref() == Some(path.as_path()))
+            .unwrap_or(true)
+        {
             return;
         }
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        detail.preview_epoch = detail.preview_epoch.wrapping_add(1);
-        let epoch = detail.preview_epoch;
-        if let Some(old) = detail.preview.take()
-            && let PreviewSlot::Ready { image, .. } = old.slot
-        {
-            cx.drop_image(image, None);
-        }
-        detail.preview = Some(DetailPreview {
-            path: path.clone(),
-            slot: PreviewSlot::Loading,
-        });
-        let sender = self.sender.clone();
-        let source = std::path::PathBuf::from(path.clone());
-        std::thread::spawn(move || {
-            let result = dataset::load_image_preview(&source, 1600);
-            let _ = sender.send(AppEvent::InferencePreview {
-                epoch,
-                path,
-                result,
-            });
-        });
+        detail.selected = Some(path.clone());
+        detail.predict_attempted = None;
+        self.reset_detail_frame(cx);
+        self.settings.inference_image = Some(path.to_string_lossy().into_owned());
+        self.save_settings();
+        self.sync_detail_state(cx);
+        cx.notify();
     }
 
-    fn handle_inference_preview(
+    /// Выбирает первый кадр текущей выборки, если ничего не выбрано.
+    pub fn ensure_detail_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if detail.selected.is_some() {
+            return;
+        }
+        let Some(first) = self
+            .browser
+            .split()
+            .and_then(|split| split.images.first().cloned())
+        else {
+            return;
+        };
+        self.select_detail_image(first.image, cx);
+    }
+
+    /// Текущий кадр: элемент выборки или произвольный файл.
+    fn detail_target(&self) -> Option<(PathBuf, Option<DatasetImage>)> {
+        let detail = self.detail.as_ref()?;
+        match detail.selected.as_ref() {
+            Some(path) => {
+                let item = self
+                    .browser
+                    .split()
+                    .and_then(|split| split.images.iter().find(|item| item.image == *path))
+                    .cloned()?;
+                Some((path.clone(), Some(item)))
+            }
+            None => {
+                let path = PathBuf::from(self.settings.inference_image_path()?);
+                path.is_file().then_some((path, None))
+            }
+        }
+    }
+
+    /// Синхронизирует выбранный кадр с выборкой датасета и переключателями разметки.
+    fn sync_detail_state(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        // Пока датасет читается, не подставляем прошлый файл из настроек:
+        // иначе на открытии страницы запускался бы лишний инференс.
+        if detail.selected.is_none()
+            && matches!(self.browser.state, LoadState::Loading)
+            && self.settings.viewer_dataset_path().is_some()
+        {
+            return;
+        }
+        let options = self.browser.options();
+        let Some((path, item)) = self.detail_target() else {
+            if detail.frame.is_some() || detail.prediction.is_some() {
+                self.reset_detail_frame(cx);
+            }
+            self.maybe_auto_predict(cx);
+            return;
+        };
+
+        let current = self.detail.as_ref().and_then(|detail| detail.frame.as_ref());
+        let path_changed = current
+            .map(|frame| frame.path != path)
+            .unwrap_or(true);
+        let needs_frame = current
+            .map(|frame| frame.path != path || frame.options != options)
+            .unwrap_or(true);
+
+        if needs_frame {
+            if path_changed {
+                self.reset_detail_frame(cx);
+            }
+            let Some(detail) = self.detail.as_mut() else {
+                return;
+            };
+            detail.frame_epoch = detail.frame_epoch.wrapping_add(1);
+            if let Some(old) = detail.frame.take() {
+                Self::drop_frame(old, cx);
+            }
+            let epoch = detail.frame_epoch;
+            detail.frame = Some(DetailFrame {
+                path: path.clone(),
+                options,
+                base: PreviewSlot::Loading,
+            });
+            let sender = self.sender.clone();
+            let event_path = path.to_string_lossy().into_owned();
+            std::thread::spawn(move || {
+                let result = match item.as_ref() {
+                    Some(item) => dataset::render_preview(item, options),
+                    None => dataset::load_image_preview(&path, PREVIEW_MAX_SIDE),
+                };
+                let _ = sender.send(AppEvent::DetailFrame {
+                    epoch,
+                    path: event_path,
+                    options,
+                    result,
+                });
+            });
+        }
+
+        self.maybe_auto_predict(cx);
+    }
+
+    fn handle_detail_frame(
         &mut self,
         epoch: u64,
         path: String,
+        options: PreviewOptions,
         result: Result<PreviewImage, String>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(detail) = self.detail.as_mut() else {
+            Self::drop_preview(result, cx);
             return false;
         };
-        if epoch != detail.preview_epoch {
+        if epoch != detail.frame_epoch {
+            Self::drop_preview(result, cx);
             return false;
         }
-        if detail
-            .preview
-            .as_ref()
-            .map(|preview| preview.path != path)
-            .unwrap_or(true)
-        {
+        let Some(frame) = detail.frame.as_mut() else {
+            Self::drop_preview(result, cx);
+            return false;
+        };
+        if Path::new(&path) != frame.path || frame.options != options {
+            Self::drop_preview(result, cx);
             return false;
         }
-        if let Some(old) = detail.preview.take()
-            && let PreviewSlot::Ready { image, .. } = old.slot
+        if let PreviewSlot::Ready { image, .. } =
+            std::mem::replace(&mut frame.base, PreviewSlot::Loading)
         {
             cx.drop_image(image, None);
         }
-        detail.preview = Some(DetailPreview {
-            path,
-            slot: match result {
-                Ok(preview) => PreviewSlot::Ready {
-                    image: preview.image,
-                    source_width: preview.source_width,
-                    source_height: preview.source_height,
-                },
-                Err(message) => PreviewSlot::Failed(message),
+        frame.base = match result {
+            Ok(preview) => PreviewSlot::Ready {
+                image: preview.image,
+                source_width: preview.source_width,
+                source_height: preview.source_height,
             },
-        });
+            Err(message) => PreviewSlot::Failed(message),
+        };
         cx.notify();
         true
+    }
+
+    fn apply_prediction(&mut self, value: Value, cx: &mut Context<Self>) {
+        let Ok(summary) = serde_json::from_value::<PredictionSummary>(value) else {
+            return;
+        };
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        let Some(frame) = detail.frame.as_ref() else {
+            return;
+        };
+        if Path::new(&summary.image) != frame.path {
+            return;
+        }
+        detail.prediction = Some(summary);
+        detail.prediction_error = None;
+        cx.notify();
+    }
+
+    fn apply_prediction_error(&mut self, message: String, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        let current = detail
+            .frame
+            .as_ref()
+            .map(|frame| detail.predict_attempted.as_deref() == Some(frame.path.as_path()))
+            .unwrap_or(false);
+        if !current || detail.prediction.is_some() {
+            return;
+        }
+        detail.prediction_error = Some(message);
+        cx.notify();
+    }
+
+    fn maybe_auto_predict(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        if !detail.auto_predict || detail.prediction.is_some() || detail.prediction_error.is_some()
+        {
+            return;
+        }
+        let Some(frame) = detail.frame.as_ref() else {
+            return;
+        };
+        if detail.predict_attempted.as_deref() == Some(frame.path.as_path()) {
+            return;
+        }
+        let Some(model) = self.models.iter().find(|model| model.id == detail.model_id) else {
+            return;
+        };
+        if !model.predictable || model.task == "prompt_segment" {
+            return;
+        }
+        if self.is_busy(Action::Predict, &detail.model_id)
+            && detail.predict_attempted.as_deref() == Some(frame.path.as_path())
+        {
+            // Инференс уже идёт (или ждёт очереди) именно для этого кадра.
+            return;
+        }
+        self.request_detail_prediction(cx);
+    }
+
+    /// Запускает инференс для выбранного кадра (кнопка и авторежим).
+    pub fn request_detail_prediction(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let model_id = detail.model_id.clone();
+        let Some(path) = detail
+            .frame
+            .as_ref()
+            .map(|frame| frame.path.clone())
+            .or_else(|| self.settings.inference_image_path().map(PathBuf::from))
+        else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        if self.is_busy(Action::Predict, &model_id) {
+            self.stop(Action::Predict, &model_id, cx);
+        }
+        if let Some(detail) = self.detail.as_mut() {
+            detail.predict_attempted = Some(path.clone());
+            detail.prediction_error = None;
+        }
+        self.settings.inference_image = Some(path.to_string_lossy().into_owned());
+        self.save_settings();
+        self.enqueue(Action::Predict, &model_id, cx);
+    }
+
+    pub fn toggle_detail_auto_predict(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.as_mut() else {
+            return;
+        };
+        detail.auto_predict = !detail.auto_predict;
+        detail.predict_attempted = None;
+        cx.notify();
     }
 
     /// Перечитывает датасет по пути из настроек; работа идёт в фоновом потоке.
@@ -584,7 +882,7 @@ impl VisualApp {
 
     /// Догружает карточки для видимых строк галереи и вытесняет дальние.
     fn sync_gallery_previews(&mut self, cx: &mut Context<Self>) {
-        if self.page != Page::Dataset {
+        if self.page != Page::Dataset && self.detail.is_none() {
             return;
         }
         let Some(images) = self.browser.split().map(|split| split.images.clone()) else {
@@ -650,6 +948,14 @@ impl VisualApp {
         self.drop_gallery_previews(cx);
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         self.browser.select_split(index);
+        if self.detail.is_some() {
+            if let Some(detail) = self.detail.as_mut() {
+                detail.selected = None;
+                detail.predict_attempted = None;
+            }
+            self.reset_detail_frame(cx);
+            self.ensure_detail_selection(cx);
+        }
         self.sync_gallery_previews(cx);
         cx.notify();
     }
@@ -715,20 +1021,34 @@ impl VisualApp {
         self.detail = Some(ModelDetail {
             model_id: model_id.to_string(),
             run: None,
-            preview: None,
-            preview_epoch: 0,
+            selected: None,
+            frame: None,
+            frame_epoch: 0,
+            prediction: None,
+            prediction_error: None,
+            predict_attempted: None,
+            auto_predict: true,
         });
-        self.sync_inference_preview(cx);
+        self.ensure_viewer_loaded(cx);
+        self.browser.reset_visible();
+        self.browser.scroll_to_top();
+        self.ensure_detail_selection(cx);
         cx.notify();
     }
 
     pub fn close_model_detail(&mut self, cx: &mut Context<Self>) {
-        if let Some(detail) = self.detail.take() {
-            if let Some(preview) = detail.preview
-                && let PreviewSlot::Ready { image, .. } = preview.slot
-            {
-                cx.drop_image(image, None);
-            }
+        let was_predicting = self
+            .detail
+            .as_ref()
+            .map(|detail| detail.model_id.clone())
+            .filter(|model_id| self.is_busy(Action::Predict, model_id));
+        if let Some(model_id) = was_predicting {
+            self.stop(Action::Predict, &model_id, cx);
+        }
+        if let Some(mut detail) = self.detail.take()
+            && let Some(frame) = detail.frame.take()
+        {
+            Self::drop_frame(frame, cx);
         }
         cx.notify();
     }
@@ -790,11 +1110,15 @@ impl VisualApp {
         cx.notify();
     }
 
-    /// Порог уверенности инференса; действует на следующий запуск.
-    pub fn bump_conf(&mut self, delta: i32, cx: &mut Context<Self>) {
-        self.settings.bump_conf(delta);
-        self.save_settings();
+    /// Порог уверенности инференса из ползунка; фильтрует готовые детекции.
+    pub fn set_conf(&mut self, percent: u32, cx: &mut Context<Self>) {
+        self.settings.set_conf(percent);
         cx.notify();
+    }
+
+    /// Сохраняет порог после отпускания ползунка, а не на каждом шаге.
+    pub fn persist_settings(&mut self) {
+        self.save_settings();
     }
 
     pub fn cycle_image_size(&mut self, cx: &mut Context<Self>) {
@@ -867,7 +1191,7 @@ impl VisualApp {
         .detach();
     }
 
-    /// Изображение для пробного инференса на странице модели.
+    /// Произвольный файл вместо кадра датасета на странице модели.
     pub fn pick_inference_image(&mut self, cx: &mut Context<Self>) {
         let options = PathPromptOptions {
             files: true,
@@ -882,6 +1206,11 @@ impl VisualApp {
                     let _ = this.update(cx, |this, cx| {
                         this.settings.inference_image = Some(path.to_string_lossy().into_owned());
                         this.save_settings();
+                        if let Some(detail) = this.detail.as_mut() {
+                            detail.selected = None;
+                            detail.predict_attempted = None;
+                        }
+                        this.reset_detail_frame(cx);
                         cx.notify();
                     });
                 }
@@ -1008,9 +1337,28 @@ impl VisualApp {
                 self.settings.dataset_path(),
                 self.settings.images_path(),
             );
-            match bridge::spawn_job(&self.python, &request, key.clone(), self.sender.clone()) {
+            let token = self.next_token;
+            self.next_token = self.next_token.wrapping_add(1);
+            if self.next_token == 0 {
+                // Ноль зарезервирован за задачей в очереди.
+                self.next_token = 1;
+            }
+            if let Some(job) = self.jobs.get_mut(&key) {
+                job.token = token;
+            }
+            match bridge::spawn_job(
+                &self.python,
+                &request,
+                key.clone(),
+                token,
+                self.sender.clone(),
+            ) {
                 Ok(child) => {
-                    self.running = Some(Running { key: key.clone(), child });
+                    self.running = Some(Running {
+                        key: key.clone(),
+                        token,
+                        child,
+                    });
                     if let Some(job) = self.jobs.get_mut(&key) {
                         job.phase = Phase::Running;
                         job.started = Some(Instant::now());

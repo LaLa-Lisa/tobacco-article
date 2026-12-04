@@ -14,6 +14,10 @@ use serde_json::Value;
 use crate::dataset::{DatasetData, PreviewImage, PreviewKey};
 use crate::state::{Action, DeviceCatalog, Discovery, ModelInfo, Settings, file_exists};
 
+/// Порог, при котором мост считает детекции. Интерфейс фильтрует их ползунком,
+/// поэтому модель не перезапускается при изменении порога.
+pub const PREDICT_MIN_CONF: f64 = 0.01;
+
 #[derive(Debug)]
 pub enum BridgeEvent {
     Ready,
@@ -40,7 +44,13 @@ pub enum AppEvent {
     /// Повторное чтение реестра без экрана загрузки: отмечает веса, появившиеся
     /// после обучения или скачивания.
     DiscoveryRefreshed(Result<Discovery, String>),
-    Job { key: String, event: BridgeEvent },
+    /// Событие процесса задачи; `token` отбрасывает опоздавшие ответы
+    /// остановленного процесса, который успел перезапуститься.
+    Job {
+        key: String,
+        token: u64,
+        event: BridgeEvent,
+    },
     /// Результат чтения датасета для страницы «Датасет».
     Dataset {
         token: u64,
@@ -52,10 +62,11 @@ pub enum AppEvent {
         key: PreviewKey,
         result: Result<PreviewImage, String>,
     },
-    /// Аннотированный кадр последнего инференса модели.
-    InferencePreview {
+    /// Базовый кадр страницы модели: изображение с обучающей разметкой.
+    DetailFrame {
         epoch: u64,
         path: String,
+        options: crate::dataset::PreviewOptions,
         result: Result<PreviewImage, String>,
     },
 }
@@ -144,7 +155,7 @@ pub fn build_request(
         }),
         Action::Predict => serde_json::json!({
             "image": settings.inference_image_path(),
-            "conf": settings.predict_conf as f64 / 100.0,
+            "conf": PREDICT_MIN_CONF,
             "device": settings.predict_device,
         }),
     };
@@ -205,6 +216,7 @@ pub fn spawn_job(
     python: &Path,
     request: &Value,
     key: String,
+    token: u64,
     sender: mpsc::Sender<AppEvent>,
 ) -> Result<Arc<Mutex<Child>>, String> {
     let payload = serde_json::to_vec(request)
@@ -247,6 +259,7 @@ pub fn spawn_job(
                 if let Some(event) = parse_event(&line) {
                     let _ = sender.send(AppEvent::Job {
                         key: key.clone(),
+                        token,
                         event,
                     });
                 }
@@ -266,6 +279,7 @@ pub fn spawn_job(
                 }
                 let _ = sender.send(AppEvent::Job {
                     key: key.clone(),
+                    token,
                     event: BridgeEvent::Stderr(line),
                 });
             }
@@ -283,6 +297,7 @@ pub fn spawn_job(
             .and_then(|status| status.code());
         let _ = sender.send(AppEvent::Job {
             key,
+            token,
             event: BridgeEvent::Exited(code),
         });
     });
@@ -531,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn predict_request_uses_inference_settings() {
+    fn predict_request_uses_the_minimum_threshold() {
         let settings = Settings {
             inference_image: Some("frame.jpg".into()),
             predict_device: "cuda:0".into(),
@@ -542,7 +557,7 @@ mod tests {
         assert_eq!(request["action"], json!("predict"));
         assert_eq!(request["model_id"], json!("yolov8n"));
         assert_eq!(request["config"]["image"], json!("frame.jpg"));
-        assert_eq!(request["config"]["conf"], json!(0.35));
+        assert_eq!(request["config"]["conf"], json!(PREDICT_MIN_CONF));
         assert_eq!(request["config"]["device"], json!("cuda:0"));
     }
 

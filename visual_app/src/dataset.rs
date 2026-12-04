@@ -28,7 +28,7 @@ pub const GALLERY_ROW_HEIGHT: f32 = 360.0;
 pub const ALL_SPLIT_NAME: &str = "все";
 
 /// Длинная сторона предпросмотра: дальше изображение всё равно ужимается окном.
-const PREVIEW_MAX_SIDE: u32 = 1280;
+pub const PREVIEW_MAX_SIDE: u32 = 1280;
 const MASK_ALPHA: f32 = 0.55;
 const BOX_THICKNESS: u32 = 2;
 const MAX_WARNINGS: usize = 6;
@@ -47,6 +47,19 @@ const CLASS_COLORS: [[u8; 3]; 8] = [
     [251, 191, 36],
     [45, 212, 191],
     [244, 114, 182],
+];
+
+/// Палитра предсказаний отделена от цветов разметки: голубые рамки модели
+/// не путаются с жёлтыми боксами и красной/зелёной обучающей маской.
+const PREDICTION_COLORS: [[u8; 3]; 8] = [
+    [56, 189, 248],
+    [232, 121, 249],
+    [251, 146, 60],
+    [163, 230, 53],
+    [244, 114, 182],
+    [45, 212, 191],
+    [250, 204, 21],
+    [148, 163, 184],
 ];
 
 /// Одно изображение выборки и найденные рядом с ним файлы разметки.
@@ -1169,7 +1182,7 @@ pub fn render_preview(
     Ok(into_preview(canvas, source_width, source_height))
 }
 
-/// Загружает готовое изображение (например, аннотированный кадр инференса).
+/// Загружает готовое изображение (например, кадр без разметки).
 pub fn load_image_preview(path: &Path, max_side: u32) -> Result<PreviewImage, String> {
     let source = image::open(path)
         .map_err(|error| format!("Не удалось открыть {}: {error}", path.display()))?;
@@ -1179,12 +1192,15 @@ pub fn load_image_preview(path: &Path, max_side: u32) -> Result<PreviewImage, St
     Ok(into_preview(canvas, source_width, source_height))
 }
 
+/// Цвет предсказания: классы детектора нумеруются с нуля.
+pub fn prediction_color(class_id: i64) -> [u8; 3] {
+    PREDICTION_COLORS[class_id.max(0) as usize % PREDICTION_COLORS.len()]
+}
+
 /// Уменьшает изображение до заданной длинной стороны, если оно больше.
 fn canvas_for(source: &DynamicImage, max_side: u32) -> RgbaImage {
     let (width, height) = (source.width(), source.height());
-    let scale = (max_side as f64 / width.max(height) as f64).min(1.0);
-    let target_width = ((width as f64 * scale).round() as u32).max(1);
-    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    let (target_width, target_height) = scaled_size(width, height, max_side);
     if (target_width, target_height) != (width, height) {
         source
             .resize_exact(target_width, target_height, FilterType::Triangle)
@@ -1192,6 +1208,14 @@ fn canvas_for(source: &DynamicImage, max_side: u32) -> RgbaImage {
     } else {
         source.to_rgba8()
     }
+}
+
+/// Размер предпросмотра для исходного кадра: длинная сторона не больше `max_side`.
+fn scaled_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let scale = (max_side as f64 / width.max(height).max(1) as f64).min(1.0);
+    let target_width = ((width as f64 * scale).round() as u32).max(1);
+    let target_height = ((height as f64 * scale).round() as u32).max(1);
+    (target_width, target_height)
 }
 
 /// Превращает RGBA-канвас в текстуру: `RenderImage` ждёт порядок BGRA.
@@ -1817,7 +1841,7 @@ names:
         );
         fs::write(dir.path().join("train.txt"), "./images/a.png\n").unwrap();
         fs::write(
-            dir.path().join("data.yaml"),
+            &dir.path().join("data.yaml"),
             format!(
                 "path: {}\ntrain: train.txt\nnames: [tobacco, weed, tomato]\n",
                 dir.path().display()
@@ -1830,5 +1854,12 @@ names:
         assert_eq!(dataset.mask_class_label(2), "weed");
         assert_eq!(dataset.mask_class_label(3), "tomato");
         assert_eq!(dataset.mask_class_label(4), "класс 4");
+    }
+
+    #[test]
+    fn preview_size_caps_the_long_side() {
+        assert_eq!(scaled_size(640, 480, PREVIEW_MAX_SIDE), (640, 480));
+        assert_eq!(scaled_size(2560, 1280, PREVIEW_MAX_SIDE), (1280, 640));
+        assert_eq!(scaled_size(100, 2000, PREVIEW_MAX_SIDE), (64, 1280));
     }
 }

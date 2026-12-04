@@ -136,7 +136,7 @@ fn path_bar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     bar
 }
 
-fn splits_block(
+pub(crate) fn splits_block(
     app: &VisualApp,
     data: &DatasetData,
     cx: &mut Context<VisualApp>,
@@ -371,7 +371,7 @@ fn gallery(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
         )
 }
 
-fn scrollbar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Stateful<Div> {
+pub(crate) fn scrollbar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Stateful<Div> {
     let metrics = scroll_metrics(&app.browser.gallery_scroll);
     let mut track = div()
         .id("dataset-scrollbar")

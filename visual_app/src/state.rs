@@ -310,7 +310,7 @@ impl ModelFps {
     }
 }
 
-/// Ответ моста на пробный инференс: аннотированный кадр и список детекций.
+/// Ответ моста на инференс: кадр, детекции и сведения о запуске.
 #[derive(Clone, Debug, Deserialize, Default)]
 #[allow(dead_code)]
 pub struct PredictionSummary {
@@ -322,13 +322,11 @@ pub struct PredictionSummary {
     pub image_width: u32,
     #[serde(default)]
     pub image_height: u32,
-    /// Путь к PNG с рамками и масками; уникален для каждого запуска.
-    #[serde(default)]
-    pub annotated: String,
     #[serde(default)]
     pub count: usize,
     #[serde(default)]
     pub detections: Vec<PredictionBox>,
+    /// Минимальный порог, при котором модель считала детекции.
     #[serde(default)]
     pub conf: f64,
     #[serde(default)]
@@ -351,6 +349,9 @@ pub struct PredictionBox {
     /// Координаты xyxy в пикселях исходного изображения (в JSON поле `box`).
     #[serde(rename = "box", default)]
     pub xyxy: [f64; 4],
+    /// Внешний контур маски в пикселях исходного изображения; пусто для детекции.
+    #[serde(default)]
+    pub mask: Vec<[f64; 2]>,
 }
 
 impl ModelInfo {
@@ -581,9 +582,9 @@ impl Settings {
         self.fps_warmup = clamp_step(self.fps_warmup, delta, 1, 500, 5);
     }
 
-    /// Порог уверенности меняется шагом 5 % в диапазоне 1–100 %.
-    pub fn bump_conf(&mut self, delta: i32) {
-        self.predict_conf = clamp_step(self.predict_conf, delta, 1, 100, 5);
+    /// Порог уверенности инференса в процентах (1–100): ползунок в интерфейсе.
+    pub fn set_conf(&mut self, percent: u32) {
+        self.predict_conf = percent.clamp(1, 100);
     }
 
     pub fn cycle_image_size(&mut self) {
@@ -634,6 +635,8 @@ impl Phase {
 pub struct JobState {
     pub action: Action,
     pub model_id: String,
+    /// Поколение процесса моста; ноль, пока задача в очереди.
+    pub token: u64,
     pub phase: Phase,
     pub fraction: f32,
     pub stage: String,
@@ -653,6 +656,7 @@ impl JobState {
         Self {
             action,
             model_id: model_id.into(),
+            token: 0,
             phase: Phase::Idle,
             fraction: 0.0,
             stage: String::new(),
@@ -975,15 +979,13 @@ mod tests {
     }
 
     #[test]
-    fn confidence_steps_within_percent_bounds() {
+    fn confidence_slider_is_clamped_to_percent_bounds() {
         let mut settings = Settings::default();
-        settings.predict_conf = 10;
-        settings.bump_conf(-1);
-        assert_eq!(settings.predict_conf, 5);
-        settings.bump_conf(-5);
+        settings.set_conf(0);
         assert_eq!(settings.predict_conf, 1);
-        settings.predict_conf = 98;
-        settings.bump_conf(1);
+        settings.set_conf(37);
+        assert_eq!(settings.predict_conf, 37);
+        settings.set_conf(250);
         assert_eq!(settings.predict_conf, 100);
     }
 
@@ -1060,9 +1062,8 @@ mod tests {
             "image": "C:\\data\\frame.jpg",
             "image_width": 1280,
             "image_height": 720,
-            "annotated": "C:\\visual_app\\predictions\\yolov8n-1.png",
             "count": 1,
-            "conf": 0.25,
+            "conf": 0.01,
             "device": "cuda:0",
             "weights_kind": "pretrained",
             "elapsed_s": 0.042,
@@ -1070,7 +1071,8 @@ mod tests {
                 "class_id": 0,
                 "label": "tobacco",
                 "score": 0.87,
-                "box": [10.0, 20.0, 110.0, 220.0]
+                "box": [10.0, 20.0, 110.0, 220.0],
+                "mask": [[10.0, 20.0], [110.0, 20.0], [110.0, 220.0]]
             }]
         }"#;
         let summary: PredictionSummary = serde_json::from_str(raw).unwrap();
@@ -1078,6 +1080,7 @@ mod tests {
         assert_eq!(summary.detections.len(), 1);
         assert_eq!(summary.detections[0].label, "tobacco");
         assert_eq!(summary.detections[0].xyxy, [10.0, 20.0, 110.0, 220.0]);
+        assert_eq!(summary.detections[0].mask.len(), 3);
         assert_eq!(summary.image_width, 1280);
     }
 }

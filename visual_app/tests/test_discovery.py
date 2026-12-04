@@ -322,7 +322,7 @@ class FpsDiscoveryTests(unittest.TestCase):
 
 class PredictionRenderingTests(unittest.TestCase):
     @staticmethod
-    def prediction(boxes, scores, classes, masks=None, shape=(30, 40)):
+    def prediction(boxes, scores, classes, masks=None, shape=(30, 40), native=None):
         import numpy as np
 
         return SimpleNamespace(
@@ -331,7 +331,8 @@ class PredictionRenderingTests(unittest.TestCase):
             scores=np.asarray(scores, dtype=float),
             class_ids=None if classes is None else np.asarray(classes),
             names={0: "tobacco", 2: "weed"},
-            masks=masks,
+            masks=None if masks is None else np.asarray(masks),
+            native=native,
         )
 
     def test_detections_use_class_names_and_original_coordinates(self) -> None:
@@ -344,44 +345,74 @@ class PredictionRenderingTests(unittest.TestCase):
         self.assertEqual([item["label"] for item in detections], ["weed", "tobacco"])
         self.assertEqual(detections[0]["box"], [1.0, 2.0, 3.0, 4.0])
         self.assertEqual(detections[0]["score"], 0.9)
+        self.assertEqual(detections[0]["mask"], [])
 
-    def test_annotated_png_with_masks_is_written(self) -> None:
-        from PIL import Image
+    def test_detections_are_sorted_by_score_and_capped(self) -> None:
+        prediction = self.prediction(
+            [[0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 2.0, 2.0], [2.0, 2.0, 3.0, 3.0]],
+            [0.2, 0.9, 0.5],
+            [0, 0, 0],
+        )
+        detections = jobs._annotation_payload(prediction, limit=2)
+        self.assertEqual([item["score"] for item in detections], [0.9, 0.5])
+
+    def test_mask_contours_come_from_the_provider_polygons(self) -> None:
         import numpy as np
 
-        with temp_directory() as directory:
-            source = Path(directory) / "frame.png"
-            Image.new("RGB", (40, 30), (20, 30, 40)).save(source)
-            mask = np.zeros((30, 40), dtype=bool)
-            mask[5:20, 5:20] = True
-            prediction = self.prediction(
-                [[5.0, 5.0, 25.0, 20.0]], [0.8], [1], masks=np.asarray([mask])
+        native = SimpleNamespace(
+            masks=SimpleNamespace(
+                xy=[np.asarray([[1.0, 2.0], [5.0, 2.0], [5.0, 8.0], [1.0, 8.0]])]
             )
-            detections = jobs._annotation_payload(prediction)
-            destination = Path(directory) / "annotated.png"
-            width, height = jobs._render_annotated(
-                source, prediction, detections, destination
-            )
-            self.assertEqual((width, height), (40, 30))
-            self.assertTrue(destination.is_file())
-            with Image.open(destination) as saved:
-                self.assertEqual(saved.size, (40, 30))
-                self.assertEqual(saved.mode, "RGB")
+        )
+        prediction = self.prediction(
+            [[1.0, 2.0, 5.0, 8.0]], [0.8], [1], masks=np.ones((1, 30, 40)), native=native
+        )
+        detections = jobs._annotation_payload(prediction)
+        self.assertEqual(len(detections[0]["mask"]), 4)
+        self.assertEqual(detections[0]["mask"][0], [1.0, 2.0])
 
-    def test_annotated_image_is_resized_to_the_preview_limit(self) -> None:
-        from PIL import Image
+    def test_masks_stay_attached_after_sorting_by_score(self) -> None:
+        import numpy as np
 
-        with temp_directory() as directory:
-            source = Path(directory) / "large.png"
-            Image.new("RGB", (3200, 1600), (10, 10, 10)).save(source)
-            prediction = self.prediction([[1.0, 1.0, 10.0, 10.0]], [0.5], [0], shape=(1600, 3200))
-            detections = jobs._annotation_payload(prediction)
-            destination = Path(directory) / "large-annotated.png"
-            width, height = jobs._render_annotated(
-                source, prediction, detections, destination
+        native = SimpleNamespace(
+            masks=SimpleNamespace(
+                xy=[
+                    np.asarray([[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]]),
+                    np.asarray([[7.0, 7.0], [8.0, 7.0], [8.0, 8.0]]),
+                ]
             )
-            self.assertEqual(width, jobs.PREDICTION_MAX_SIDE)
-            self.assertEqual(height, jobs.PREDICTION_MAX_SIDE // 2)
+        )
+        prediction = self.prediction(
+            [[1.0, 1.0, 2.0, 2.0], [7.0, 7.0, 8.0, 8.0]],
+            [0.2, 0.9],
+            [0, 0],
+            masks=np.ones((2, 30, 40)),
+            native=native,
+        )
+        detections = jobs._annotation_payload(prediction)
+        self.assertEqual([item["score"] for item in detections], [0.9, 0.2])
+        self.assertEqual(detections[0]["mask"][0], [7.0, 7.0])
+        self.assertEqual(detections[1]["mask"][0], [1.0, 1.0])
+
+    def test_binary_masks_fall_back_to_contours_when_opencv_is_available(self) -> None:
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("OpenCV не установлен")
+        import numpy as np
+
+        mask = np.zeros((30, 40), dtype=bool)
+        mask[5:20, 5:20] = True
+        prediction = self.prediction(
+            [[5.0, 5.0, 25.0, 20.0]], [0.8], [1], masks=np.asarray([mask])
+        )
+        detections = jobs._annotation_payload(prediction)
+        self.assertGreaterEqual(len(detections[0]["mask"]), 3)
+
+    def test_no_mask_means_no_polygon_work(self) -> None:
+        prediction = self.prediction([[1.0, 1.0, 10.0, 10.0]], [0.5], [0])
+        self.assertIsNone(jobs._mask_polygons(prediction, 1))
+        self.assertEqual(jobs._annotation_payload(prediction)[0]["mask"], [])
 
 
 class PredictDispatchTests(unittest.TestCase):

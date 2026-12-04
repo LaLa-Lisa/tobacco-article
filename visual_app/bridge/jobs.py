@@ -20,21 +20,13 @@ MAX_IMAGES = 32
 FPS_RESULTS = Path(__file__).resolve().parent.parent / "fps_results.json"
 # История замеров: страница просмотра модели рисует по ней график FPS.
 FPS_HISTORY_LIMIT = 20
-# Аннотированные кадры инференса: уникальное имя на запуск, старые удаляются.
-PREDICTIONS_DIR = Path(__file__).resolve().parent.parent / "predictions"
-PREDICTION_LIMIT = 8
-PREDICTION_MAX_SIDE = 1600
-# Цвета классов на аннотированном изображении; повторяются по кругу.
-CLASS_COLORS = [
-    (255, 214, 48),
-    (26, 230, 51),
-    (255, 51, 51),
-    (96, 165, 250),
-    (192, 132, 252),
-    (251, 191, 36),
-    (45, 212, 191),
-    (244, 114, 182),
-]
+# Инференс считается при минимальном пороге, а интерфейс фильтрует детекции
+# ползунком. Так порог меняется без повторного запуска модели.
+PREDICT_MIN_CONF = 0.01
+DETECTION_LIMIT = 300
+# Контуры масок передаются в интерфейс, который сам рисует их поверх кадра;
+# файлы предсказаний на диск не пишутся.
+MASK_POINT_LIMIT = 240
 
 
 def _spec(model_id: str):
@@ -343,8 +335,71 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
     return result
 
 
-def _annotation_payload(prediction) -> list[dict]:
-    """Детекции в координатах исходного изображения для таблицы интерфейса."""
+def _simplify_polygon(points, limit: int = MASK_POINT_LIMIT) -> list[list[float]]:
+    """Контур маски в координатах исходного кадра, сжатый до `limit` точек."""
+    import numpy as np
+
+    array = np.asarray(points, dtype=float).reshape(-1, 2)
+    array = array[np.isfinite(array).all(axis=1)]
+    if len(array) < 3:
+        return []
+    if len(array) > limit:
+        step = int(np.ceil(len(array) / limit))
+        array = array[::step]
+    return [[round(float(x), 1), round(float(y), 1)] for x, y in array]
+
+
+def _mask_polygons(prediction, count: int, indices=None):
+    """Внешние контуры масок для выбранных детекций в исходных координатах.
+
+    Ultralytics уже хранит упрощённые контуры (`masks.xy`). Для провайдеров,
+    которые отдают только бинарные маски (RF-DETR), контур извлекается через
+    OpenCV; без него детекции остаются, но без заливки маски.
+    """
+    if count == 0:
+        return None
+    masks = getattr(prediction, "masks", None)
+    if masks is None:
+        return None
+    selected = list(range(count)) if indices is None else list(indices)
+
+    native = getattr(prediction, "native", None)
+    native_masks = getattr(native, "masks", None) if native is not None else None
+    contours = getattr(native_masks, "xy", None)
+    if contours is not None:
+        items = list(contours)
+        if all(index < len(items) for index in selected):
+            return [_simplify_polygon(items[index]) for index in selected]
+
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    array = np.asarray(masks)
+    if array.ndim != 3 or any(index >= len(array) for index in selected):
+        return None
+    polygons = []
+    for index in selected:
+        mask = array[index].astype(np.uint8) * 255
+        found, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not found:
+            polygons.append([])
+            continue
+        contour = max(found, key=cv2.contourArea)
+        epsilon = 0.002 * cv2.arcLength(contour, True)
+        contour = cv2.approxPolyDP(contour, epsilon, True).reshape(-1, 2)
+        polygons.append(_simplify_polygon(contour))
+    return polygons
+
+
+def _annotation_payload(prediction, limit: int = DETECTION_LIMIT) -> list[dict]:
+    """Детекции в координатах исходного изображения для интерфейса.
+
+    Возвращаются все детекции до `limit` включительно по убыванию score:
+    выбранный в интерфейсе порог только скрывает часть из них, поэтому
+    повторный запуск модели при движении ползунка не нужен.
+    """
     import numpy as np
 
     boxes = np.asarray(prediction.boxes_xyxy, dtype=float).reshape(-1, 4)
@@ -362,94 +417,27 @@ def _annotation_payload(prediction) -> list[dict]:
             label = str(names.get(class_id, ""))
         detections.append(
             {
+                "order": index,
                 "class_id": class_id,
                 "label": label or (str(class_id) if class_id >= 0 else "object"),
                 "score": round(score, 4),
                 "box": [round(float(value), 2) for value in box],
             }
         )
+
+    detections.sort(key=lambda item: item["score"], reverse=True)
+    detections = detections[:limit]
+    indices = [item.pop("order") for item in detections]
+    polygons = _mask_polygons(prediction, len(detections), indices)
+    for index, detection in enumerate(detections):
+        detection["mask"] = (
+            polygons[index] if polygons is not None and index < len(polygons) else []
+        )
     return detections
 
 
-def _render_annotated(image_path: Path, prediction, detections: list[dict], destination: Path):
-    """Рисует рамки и маски поверх кадра; сохраняет PNG и возвращает его размер."""
-    import numpy as np
-    from PIL import Image, ImageDraw, ImageFont
-
-    with Image.open(image_path) as source:
-        rgb = source.convert("RGB")
-    source_width, source_height = rgb.size
-    scale = min(1.0, PREDICTION_MAX_SIDE / max(source_width, source_height))
-    width = max(1, round(source_width * scale))
-    height = max(1, round(source_height * scale))
-    if (width, height) != (source_width, source_height):
-        rgb = rgb.resize((width, height), Image.LANCZOS)
-
-    shape = getattr(prediction, "image_shape", (source_height, source_width))
-    shape_height, shape_width = int(shape[0]), int(shape[1])
-    scale_x = width / max(shape_width, 1)
-    scale_y = height / max(shape_height, 1)
-
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    masks = getattr(prediction, "masks", None)
-    if masks is not None:
-        masks = np.asarray(masks)
-        for index in range(min(len(detections), len(masks))):
-            class_id = max(int(detections[index]["class_id"]), 0)
-            color = CLASS_COLORS[class_id % len(CLASS_COLORS)]
-            mask = Image.fromarray((masks[index].astype(np.uint8) * 255))
-            if mask.size != (width, height):
-                mask = mask.resize((width, height), Image.NEAREST)
-            layer = Image.new("RGBA", (width, height), (*color, 89))
-            overlay = Image.composite(layer, overlay, mask)
-    canvas = Image.alpha_composite(rgb.convert("RGBA"), overlay)
-    draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.load_default(size=max(11, round(width / 90)))
-    except TypeError:
-        font = ImageFont.load_default()
-    thickness = max(2, round(min(width, height) / 400))
-    for detection in detections:
-        x1, y1, x2, y2 = detection["box"]
-        x1, x2 = sorted((x1 * scale_x, x2 * scale_x))
-        y1, y2 = sorted((y1 * scale_y, y2 * scale_y))
-        color = CLASS_COLORS[max(int(detection["class_id"]), 0) % len(CLASS_COLORS)]
-        draw.rectangle((x1, y1, x2, y2), outline=color, width=thickness)
-        caption = f"{detection['label']} {detection['score']:.2f}"
-        left, top, right, bottom = draw.textbbox((0, 0), caption, font=font)
-        text_height = bottom - top
-        text_width = right - left
-        anchor_y = max(0, y1 - text_height - 4)
-        draw.rectangle(
-            (x1, anchor_y, x1 + text_width + 6, anchor_y + text_height + 4),
-            fill=(*color, 220),
-        )
-        draw.text((x1 + 3, anchor_y + 2), caption, fill=(20, 20, 24), font=font)
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    canvas.convert("RGB").save(destination, format="PNG")
-    return width, height
-
-
-def _prune_predictions(model_id: str) -> None:
-    """Удаляет старые кадры модели: история запусков не растёт бесконечно."""
-    try:
-        files = sorted(
-            PREDICTIONS_DIR.glob(f"{model_id}-*.png"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        return
-    for path in files[PREDICTION_LIMIT:]:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-
-
 def predict(payload: dict, progress: Progress, tap) -> dict:
-    """Пробный инференс на одном выбранном изображении."""
+    """Инференс на одном кадре: детекции и контуры масок без записи на диск."""
     from scripts.workflows import load_model
 
     config = payload.get("config") or {}
@@ -467,8 +455,9 @@ def predict(payload: dict, progress: Progress, tap) -> dict:
     image = Path(source).expanduser()
     if not image.is_file() or image.suffix.lower() not in IMAGE_SUFFIXES:
         raise FileNotFoundError(f"Изображение не найдено или не подходит: {image}")
-    conf = _number(config.get("conf"), 4)
-    conf = 0.25 if conf is None else min(max(conf, 0.0), 1.0)
+    # Фиксированный минимальный порог: ползунок в интерфейсе только фильтрует
+    # уже полученные детекции и не перезапускает модель.
+    conf = PREDICT_MIN_CONF
     device = str(config.get("device") or "cpu")
 
     progress.update(0.05, stage="Image", detail=image.name, indeterminate=True, force=True)
@@ -490,29 +479,18 @@ def predict(payload: dict, progress: Progress, tap) -> dict:
         raise RuntimeError(f"{spec.id}: провайдер не вернул предсказаний")
     prediction = predictions[0]
     detections = _annotation_payload(prediction)
+    height, width = array.shape[:2]
 
-    progress.update(
-        0.75,
-        stage="Drawing",
-        detail=f"детекций: {len(detections)}",
-        indeterminate=True,
-        force=True,
-    )
-    destination = (
-        PREDICTIONS_DIR / f"{spec.id}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}.png"
-    )
-    width, height = _render_annotated(image, prediction, detections, destination)
-    _prune_predictions(spec.id)
     progress.update(1.0, stage="Done", detail="инференс завершён", indeterminate=False, force=True)
     return {
         "model_id": spec.id,
         "image": str(image),
-        "image_width": width,
-        "image_height": height,
-        "annotated": str(destination),
+        "image_width": int(width),
+        "image_height": int(height),
         "count": len(detections),
         "detections": detections,
         "conf": conf,
+        "min_conf": conf,
         "device": device,
         "weights": str(artifacts.checkpoint),
         "weights_kind": weights_kind,

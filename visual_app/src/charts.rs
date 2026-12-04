@@ -44,12 +44,62 @@ struct PixelLine {
     points: Vec<(f32, f32)>,
 }
 
-/// График с подписями оси Y, легендой и площадью под кривыми.
+/// Подпись оси X: название величины и метки для точек ряда.
+#[derive(Clone, Debug, Default)]
+pub struct ChartXAxis {
+    pub title: String,
+    pub labels: Vec<String>,
+}
+
+impl ChartXAxis {
+    /// Ось эпох обучения: метки берутся из `results.csv`, недостающие
+    /// заполняются порядковыми номерами.
+    pub fn epochs(epoch_labels: &[f64]) -> Self {
+        Self {
+            title: "эпоха".into(),
+            labels: epoch_labels
+                .iter()
+                .map(|value| format!("{value:.0}"))
+                .collect(),
+        }
+    }
+
+    /// Ось с готовыми метками, например временем замеров.
+    pub fn labelled(title: impl Into<String>, labels: Vec<String>) -> Self {
+        Self {
+            title: title.into(),
+            labels,
+        }
+    }
+
+    fn label_at(&self, index: usize) -> String {
+        self.labels
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("{}", index + 1))
+    }
+
+    /// Три метки под графиком: начало, середина и конец ряда.
+    pub fn ticks(&self, points: usize) -> [String; 3] {
+        if points <= 1 {
+            // Одна точка стоит у левого края: дублировать её подпись не нужно.
+            return [self.label_at(0), String::new(), String::new()];
+        }
+        [
+            self.label_at(0),
+            self.label_at((points - 1) / 2),
+            self.label_at(points - 1),
+        ]
+    }
+}
+
+/// График с подписями осей, легендой и площадью под кривыми.
 pub fn chart(
     title: impl Into<SharedString>,
     hint: impl Into<SharedString>,
     series: Vec<ChartSeries>,
     decimals: usize,
+    x: ChartXAxis,
 ) -> Div {
     let block = div()
         .flex()
@@ -191,7 +241,8 @@ pub fn chart(
             .h(px(124.)),
         );
 
-    block
+    let ticks = x.ticks(points);
+    let mut bottom = block
         .child(legend)
         .child(
             div()
@@ -216,10 +267,30 @@ pub fn chart(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .child(widgets::faint(format!("точек: {points}")))
-                .child(widgets::faint("первые значения слева")),
-        )
+                .gap_2()
+                .child(div().flex_none().w(px(48.)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_between()
+                        .child(widgets::faint(ticks[0].clone()))
+                        .child(widgets::faint(ticks[1].clone()))
+                        .child(widgets::faint(ticks[2].clone())),
+                )
+                .child(div().flex_none().w(px(48.))),
+        );
+    if !x.title.is_empty() {
+        bottom = bottom.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(widgets::faint(format!("ось X · {}", x.title))),
+        );
+    }
+    bottom
 }
 
 /// Диапазон оси Y: от нуля до максимума с небольшим запасом сверху.
@@ -334,5 +405,25 @@ mod tests {
         assert_eq!(format_number(0.206, 3), "0.206");
         assert_eq!(format_number(12.345, 1), "12.3");
         assert_eq!(format_number(1200.0, 1), "1200");
+    }
+
+    #[test]
+    fn epoch_axis_labels_first_middle_and_last() {
+        let axis = ChartXAxis::epochs(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(axis.title, "эпоха");
+        assert_eq!(axis.ticks(5), ["1", "3", "5"]);
+        assert_eq!(axis.ticks(1), ["1", "", ""]);
+    }
+
+    #[test]
+    fn missing_axis_labels_fall_back_to_positions() {
+        let axis = ChartXAxis::epochs(&[2.0, 4.0]);
+        assert_eq!(axis.ticks(4), ["2", "4", "4"]);
+    }
+
+    #[test]
+    fn custom_axis_keeps_its_title_and_labels() {
+        let axis = ChartXAxis::labelled("замер", vec!["09:41".into(), "10:15".into(), "11:30".into()]);
+        assert_eq!(axis.ticks(3), ["09:41", "10:15", "11:30"]);
     }
 }
