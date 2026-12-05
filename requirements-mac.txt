@@ -1,0 +1,43 @@
+# macOS (Apple silicon), Python 3.12, CPU/MPS.
+# This is the subset of requirements.txt that runs without CUDA. It installs
+# PyPI PyTorch builds (Metal/MPS instead of CUDA) and omits the pinned SAM 3
+# source build, which upstream trains only with NVIDIA GPUs and Triton.
+#
+#   python3.12 -m venv .venv
+#   .venv/bin/python -m pip install --upgrade pip
+#   .venv/bin/python -m pip install -r requirements-mac.txt
+#
+# mmdetection is not included; it keeps its separate environment (see
+# manual_notebooks/README.md).
+
+# Jupyter and notebook validation
+ipykernel>=6.29,<8
+ipython>=8.18,<10
+jupyterlab>=4.3,<5
+nbclient>=0.10,<1
+nbformat>=5.10,<6
+
+# Data preparation, visualization, and benchmarking
+matplotlib>=3.8,<4
+numpy==1.26.4
+opencv-python==4.11.0.86
+# Roboflow requires the headless distribution. Keep both OpenCV versions aligned.
+opencv-python-headless==4.11.0.86
+pandas>=2.2,<3
+Pillow>=10,<14
+psutil>=5.9
+pycocotools>=2.0.10,<3
+pyyaml>=6
+scipy>=1.12,<2
+tqdm>=4.66
+
+# Model runtimes: PyPI wheels for macOS arm64 (CPU and MPS)
+torch==2.10.0
+torchvision==0.25.0
+ultralytics==8.4.81
+rfdetr[train]==1.12.1
+# RF-DETR's Vernier evaluator needs PyArrow compatible with NumPy 1.26.
+pyarrow==23.0.1
+
+# Runtime helper pinned by the SAM 3 stack; kept for a consistent environment.
+setuptools>=70,<81

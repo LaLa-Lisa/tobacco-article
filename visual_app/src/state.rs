@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -488,8 +488,17 @@ pub fn format_duration(duration: Duration) -> String {
 }
 
 /// Короткая подпись пути: последние два компонента.
+///
+/// Путь может прийти из `settings.json`, записанного на другой ОС, поэтому
+/// разделители обеих систем нормализуются до `MAIN_SEPARATOR`: на Unix `PathBuf`
+/// не считает `\` разделителем и вернул бы путь целиком.
 pub fn short_path(value: &str) -> String {
-    let path = PathBuf::from(value);
+    let normalized = if cfg!(windows) {
+        value.replace('/', "\\")
+    } else {
+        value.replace('\\', "/")
+    };
+    let path = Path::new(&normalized);
     let components: Vec<String> = path
         .components()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
@@ -500,7 +509,7 @@ pub fn short_path(value: &str) -> String {
     let tail = &components[components.len() - 2..];
     let mut label = String::from("…");
     for part in tail {
-        let _ = write!(label, "\\{part}");
+        let _ = write!(label, "{}{part}", std::path::MAIN_SEPARATOR);
     }
     label
 }
@@ -596,8 +605,25 @@ mod tests {
 
     #[test]
     fn short_path_keeps_only_the_tail() {
+        let separator = std::path::MAIN_SEPARATOR;
+        let label = short_path(&format!(
+            "C:{separator}project{separator}data{separator}tobacco{separator}data.yaml"
+        ));
+        assert!(
+            label.ends_with(&format!("tobacco{separator}data.yaml")),
+            "{label}"
+        );
+        assert!(label.starts_with('…'), "{label}");
+    }
+
+    #[test]
+    fn short_path_accepts_separators_from_another_os() {
+        let separator = std::path::MAIN_SEPARATOR;
         let label = short_path("C:\\project\\data\\tobacco\\data.yaml");
-        assert!(label.ends_with("tobacco\\data.yaml"), "{label}");
+        assert!(
+            label.ends_with(&format!("tobacco{separator}data.yaml")),
+            "{label}"
+        );
         assert!(label.starts_with('…'), "{label}");
     }
 
