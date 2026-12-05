@@ -156,7 +156,10 @@ SDK напрямую: мост возвращает детекции и внеш
 
 ## Требования
 
-- Rust stable (edition 2024) и Windows SDK (`rc.exe` из Visual Studio Build Tools).
+- Rust stable (edition 2024). На Windows нужен Windows SDK (`rc.exe` из Visual
+  Studio Build Tools). На macOS достаточно Xcode Command Line Tools: gpui
+  собирает Metal-шейдеры при запуске (`runtime_shaders` в `Cargo.toml`), потому
+  что `xcrun metal` поставляется только с полным Xcode.
 - Python-окружение `.venv-notebooks` в корне репозитория (по умолчанию) либо
   любой интерпретатор с зависимостями исследования: `ultralytics` (и/или
   `rfdetr`, `mmdet`), `torch`, `numpy`, `Pillow`, `psutil`.

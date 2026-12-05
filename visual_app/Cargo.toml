@@ -5,7 +5,10 @@ edition = "2024"
 publish = false
 
 [dependencies]
-gpui = "0.2.2"
+# `runtime_shaders` собирает Metal-шейдеры при запуске приложения, а не на этапе
+# сборки через `xcrun metal`. Это нужно на macOS с одними Command Line Tools:
+# компилятор Metal поставляется только с полным Xcode.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = "0.25"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
