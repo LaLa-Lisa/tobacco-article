@@ -138,6 +138,8 @@ pub struct PipelineState {
     pub detection_cache: HashMap<(String, String), DetectorOutput>,
     /// Показывать чёрно-белую HSV-маску вместо наложения на кадр.
     pub hsv_mask_only: bool,
+    /// Развёрнутая панель этапа; `None` — обычный ряд из пяти карточек.
+    pub focus: Option<usize>,
 }
 
 impl Default for PipelineState {
@@ -163,6 +165,7 @@ impl Default for PipelineState {
             detection_child: None,
             detection_cache: HashMap::new(),
             hsv_mask_only: false,
+            focus: None,
         }
     }
 }
@@ -1624,6 +1627,11 @@ impl VisualApp {
 
     /// Пересчитывает панели этапов в фоне; старые ответы отбрасываются.
     pub fn request_pipeline_stages(&mut self, cx: &mut Context<Self>) {
+        let max_side = if self.pipeline.focus.is_some() {
+            pipeline::FOCUS_MAX_SIDE
+        } else {
+            pipeline::STAGE_MAX_SIDE
+        };
         let (sample, params, detections, mask_only, source) = {
             let PipelineLoad::Ready(samples) = &self.pipeline.load else {
                 return;
@@ -1663,6 +1671,7 @@ impl VisualApp {
                 params,
                 detections.as_ref(),
                 mask_only,
+                max_side,
                 source.as_ref(),
             );
             let _ = sender.send(AppEvent::PipelineStages { generation, result });
@@ -1736,6 +1745,43 @@ impl VisualApp {
             self.request_pipeline_stages(cx);
         }
         cx.notify();
+    }
+
+    /// Разворачивает этап на всю ширину; повторный клик возвращает ряд.
+    pub fn toggle_pipeline_focus(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= 5 {
+            return;
+        }
+        let focus = if self.pipeline.focus == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        self.set_pipeline_focus(focus, cx);
+    }
+
+    /// Переключает развёрнутую панель. При смене самого режима (ряд ↔ фокус)
+    /// нужен другой размер превью; переход между этапами внутри фокуса
+    /// переиспользует уже посчитанные текстуры.
+    pub fn set_pipeline_focus(&mut self, focus: Option<usize>, cx: &mut Context<Self>) {
+        let focus = focus.map(|index| index.min(4));
+        if self.pipeline.focus == focus {
+            return;
+        }
+        let resolution_changed = self.pipeline.focus.is_some() != focus.is_some();
+        self.pipeline.focus = focus;
+        if resolution_changed {
+            self.request_pipeline_stages(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn step_pipeline_focus(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some(current) = self.pipeline.focus else {
+            return;
+        };
+        let next = (current as i32 + delta).rem_euclid(5) as usize;
+        self.set_pipeline_focus(Some(next), cx);
     }
 
     pub fn set_pipeline_confidence(&mut self, fraction: f32, cx: &mut Context<Self>) {

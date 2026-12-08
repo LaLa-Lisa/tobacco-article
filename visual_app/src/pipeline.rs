@@ -17,6 +17,8 @@ use crate::dataset::{self, DatasetImage, PreviewImage};
 /// Длинная сторона панели: пять карточек стоят рядом, и превью занимает
 /// примерно 200–400 px на экране. Меньше пикселей — плавнее перетаскивание.
 pub const STAGE_MAX_SIDE: u32 = 400;
+/// Размер превью в режиме фокуса: одна панель занимает почти всё окно.
+pub const FOCUS_MAX_SIDE: u32 = 900;
 /// Значение маски табака и сорняка в семантической разметке.
 pub const CLASS_TOBACCO: u8 = 1;
 pub const CLASS_WEED: u8 = 2;
@@ -141,10 +143,12 @@ pub struct SourceImage {
     pub hsv: Arc<Vec<(u8, u8, u8)>>,
     pub source_width: u32,
     pub source_height: u32,
+    /// Ограничение длинной стороны, с которым собран этот кэш.
+    pub max_side: u32,
 }
 
 impl SourceImage {
-    fn load(sample: &PipelineSample) -> Result<Self, String> {
+    fn load(sample: &PipelineSample, max_side: u32) -> Result<Self, String> {
         let source = image::open(&sample.item.image).map_err(|error| {
             format!(
                 "Не удалось открыть {}: {error}",
@@ -153,7 +157,7 @@ impl SourceImage {
         })?;
         let source_width = source.width();
         let source_height = source.height();
-        let (width, height) = scaled_size(source_width, source_height, STAGE_MAX_SIDE);
+        let (width, height) = scaled_size(source_width, source_height, max_side);
         let base = if (width, height) != (source_width, source_height) {
             source
                 .resize_exact(width, height, FilterType::Triangle)
@@ -171,6 +175,7 @@ impl SourceImage {
             hsv: Arc::new(hsv),
             source_width,
             source_height,
+            max_side,
         })
     }
 }
@@ -279,12 +284,15 @@ pub fn render(
     params: PipelineParams,
     detections: Option<&DetectorOutput>,
     mask_only: bool,
+    max_side: u32,
     cached: Option<&SourceImage>,
 ) -> Result<StageSet, String> {
     let params = params.sanitized();
     let source = match cached {
-        Some(source) if source.path == sample.item.image => source.clone(),
-        _ => SourceImage::load(sample)?,
+        Some(source) if source.path == sample.item.image && source.max_side == max_side => {
+            source.clone()
+        }
+        _ => SourceImage::load(sample, max_side)?,
     };
     let source_width = source.source_width;
     let source_height = source.source_height;
@@ -820,6 +828,7 @@ mod tests {
             PipelineParams::default(),
             None,
             false,
+            STAGE_MAX_SIDE,
             None,
         )
         .expect("первый рендер");
@@ -830,11 +839,55 @@ mod tests {
             PipelineParams::default(),
             None,
             true,
+            STAGE_MAX_SIDE,
             Some(&first.source),
         )
         .expect("рендер из кэша");
         assert_eq!(second.source.path, path);
         assert_eq!(second.source.base.dimensions(), (8, 6));
+    }
+
+    #[test]
+    fn focus_resolution_rebuilds_the_source_cache() {
+        let path = std::env::temp_dir().join(format!(
+            "visual_app_pipeline_focus_{}.png",
+            std::process::id()
+        ));
+        let canvas = RgbaImage::from_pixel(1000, 500, Rgba([40, 160, 60, 255]));
+        canvas.save(&path).expect("временный кадр");
+        let sample = PipelineSample {
+            item: DatasetImage {
+                image: path.clone(),
+                label: None,
+                mask: None,
+                boxes: 0,
+                polygons: 0,
+            },
+        };
+        let row = render(
+            &sample,
+            PipelineParams::default(),
+            None,
+            false,
+            STAGE_MAX_SIDE,
+            None,
+        )
+        .expect("ряд из пяти карточек");
+        assert_eq!(row.source.max_side, STAGE_MAX_SIDE);
+        assert_eq!(row.source.base.dimensions(), (400, 200));
+
+        let focused = render(
+            &sample,
+            PipelineParams::default(),
+            None,
+            false,
+            FOCUS_MAX_SIDE,
+            Some(&row.source),
+        )
+        .expect("панель в фокусе");
+        assert_eq!(focused.source.max_side, FOCUS_MAX_SIDE);
+        assert_eq!(focused.source.base.dimensions(), (900, 450));
+        std::fs::remove_file(&path).expect("удаление временного кадра");
     }
 
     #[test]

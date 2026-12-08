@@ -232,7 +232,94 @@ fn model_summary(app: &VisualApp) -> Div {
     row
 }
 
+struct StageView {
+    title: &'static str,
+    subtitle: &'static str,
+    image: Option<Arc<gpui::RenderImage>>,
+    placeholder: String,
+    color: Rgba,
+    controls: Div,
+}
+
+/// Содержимое одного этапа. Один и тот же набор используется и в ряду из пяти
+/// карточек, и в развёрнутом режиме.
+fn stage_view(
+    app: &VisualApp,
+    samples: &PipelineSamples,
+    index: usize,
+    name: &str,
+    size: Option<String>,
+    cx: &mut Context<VisualApp>,
+) -> StageView {
+    let stages = app.pipeline.stages.as_ref();
+    let detections_ready = app.pipeline.detections.is_some();
+    let detection_placeholder = if app.pipeline.detection_error.is_some() {
+        "Детектор не дал рамок".to_string()
+    } else {
+        "Считаю детектор…".to_string()
+    };
+    let frame_index = app.pipeline.index.min(samples.count().saturating_sub(1));
+    match index {
+        0 => StageView {
+            title: "Кадр",
+            subtitle: "исходное изображение",
+            image: stages.map(|set| set.frame.image.clone()),
+            placeholder: "Загружаю кадр…".into(),
+            color: theme::muted(),
+            controls: frame_controls(samples, frame_index, name, size, cx),
+        },
+        1 => StageView {
+            title: "Детектор табака",
+            subtitle: "рамки выбранной модели",
+            image: if detections_ready {
+                stages.map(|set| set.detection.image.clone())
+            } else {
+                None
+            },
+            placeholder: detection_placeholder,
+            color: theme::warn(),
+            controls: detector_controls(app, cx),
+        },
+        2 => StageView {
+            title: "Защитная область",
+            subtitle: "рамки с отступом",
+            image: if detections_ready {
+                stages.map(|set| set.protection.image.clone())
+            } else {
+                None
+            },
+            placeholder: "Жду детекции…".into(),
+            color: theme::bad(),
+            controls: protection_controls(app, cx),
+        },
+        3 => StageView {
+            title: "HSV-растительность",
+            subtitle: "цветовой порог",
+            image: stages.map(|set| set.vegetation.image.clone()),
+            placeholder: "Считаю HSV…".into(),
+            color: theme::ok(),
+            controls: hsv_controls(app, cx),
+        },
+        _ => StageView {
+            title: "Маска сорняков",
+            subtitle: "HSV минус защита",
+            image: if detections_ready {
+                stages.map(|set| set.weeds.image.clone())
+            } else {
+                None
+            },
+            placeholder: "Жду детекции…".into(),
+            color: theme::blue(),
+            controls: weeds_controls(app, cx),
+        },
+    }
+}
+
 fn stages_row(app: &VisualApp, samples: &PipelineSamples, cx: &mut Context<VisualApp>) -> Div {
+    if let Some(index) = app.pipeline.focus {
+        return focused_stage(app, samples, index, cx);
+    }
+
     let count = samples.count();
     let index = app.pipeline.index.min(count.saturating_sub(1));
     let name = samples
@@ -240,101 +327,133 @@ fn stages_row(app: &VisualApp, samples: &PipelineSamples, cx: &mut Context<Visua
         .get(index)
         .map(|item| item.name())
         .unwrap_or_else(|| "кадр".into());
-    let stages = app.pipeline.stages.as_ref();
-    let size = stages.map(|set| format!("{}×{}", set.width, set.height));
-    let detections_ready = app.pipeline.detections.is_some();
-    let detection_placeholder = if app.pipeline.detection_error.is_some() {
-        "Детектор не дал рамок"
-    } else {
-        "Считаю детектор…"
-    };
+    let size = app
+        .pipeline
+        .stages
+        .as_ref()
+        .map(|set| format!("{}×{}", set.width, set.height));
+
+    let mut row = div().flex().gap_2().w_full();
+    for stage in 0..5 {
+        let view = stage_view(app, samples, stage, &name, size.clone(), cx);
+        row = row.child(stage_card(stage, view, cx));
+    }
+    row
+}
+
+/// Одна панель на почти всё окно: крупная картинка слева, настройки справа.
+fn focused_stage(
+    app: &VisualApp,
+    samples: &PipelineSamples,
+    index: usize,
+    cx: &mut Context<VisualApp>,
+) -> Div {
+    let index = index.min(4);
+    let count = samples.count();
+    let frame_index = app.pipeline.index.min(count.saturating_sub(1));
+    let name = samples
+        .images
+        .get(frame_index)
+        .map(|item| item.name())
+        .unwrap_or_else(|| "кадр".into());
+    let size = app
+        .pipeline
+        .stages
+        .as_ref()
+        .map(|set| format!("{}×{}", set.width, set.height));
+    let StageView {
+        title,
+        subtitle,
+        image,
+        placeholder,
+        color,
+        controls,
+    } = stage_view(app, samples, index, &name, size, cx);
 
     div()
         .flex()
-        .gap_2()
+        .flex_col()
+        .gap_3()
         .w_full()
-        .child(stage_card(
-            1,
-            "Кадр",
-            "исходное изображение",
-            stages.map(|set| set.frame.image.clone()),
-            "Загружаю кадр…",
-            theme::muted(),
-            frame_controls(samples, index, &name, size, cx),
-        ))
-        .child(stage_card(
-            2,
-            "Детектор табака",
-            "рамки выбранной модели",
-            if detections_ready {
-                stages.map(|set| set.detection.image.clone())
-            } else {
-                None
-            },
-            detection_placeholder,
-            theme::warn(),
-            detector_controls(app, cx),
-        ))
-        .child(stage_card(
-            3,
-            "Защитная область",
-            "рамки с отступом",
-            if detections_ready {
-                stages.map(|set| set.protection.image.clone())
-            } else {
-                None
-            },
-            "Жду детекции…",
-            theme::bad(),
-            protection_controls(app, cx),
-        ))
-        .child(stage_card(
-            4,
-            "HSV-растительность",
-            "цветовой порог",
-            stages.map(|set| set.vegetation.image.clone()),
-            "Считаю HSV…",
-            theme::ok(),
-            hsv_controls(app, cx),
-        ))
-        .child(stage_card(
-            5,
-            "Маска сорняков",
-            "HSV минус защита",
-            if detections_ready {
-                stages.map(|set| set.weeds.image.clone())
-            } else {
-                None
-            },
-            "Жду детекции…",
-            theme::blue(),
-            weeds_controls(app, cx),
-        ))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .flex_wrap()
+                .child(stage_header(index + 1, title, subtitle, color))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(icon_button(
+                            "‹",
+                            "pipeline-focus-prev".into(),
+                            cx.listener(|this, _, _, cx| this.step_pipeline_focus(-1, cx)),
+                        ))
+                        .child(widgets::faint(format!("{} / 5", index + 1)))
+                        .child(icon_button(
+                            "›",
+                            "pipeline-focus-next".into(),
+                            cx.listener(|this, _, _, cx| this.step_pipeline_focus(1, cx)),
+                        ))
+                        .child(icon_button(
+                            "✕",
+                            "pipeline-focus-close".into(),
+                            cx.listener(|this, _, _, cx| this.set_pipeline_focus(None, cx)),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .items_start()
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            image_area(image, placeholder, 480.0)
+                                .border_1()
+                                .border_color(theme::border()),
+                        )
+                        .child(widgets::faint(
+                            "Стрелки переключают этап, ✕ возвращает ряд из пяти карточек.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w(px(300.))
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(theme::panel())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(widgets::faint("Настройки этапа"))
+                        .child(controls),
+                ),
+        )
 }
 
-fn stage_card(
-    number: usize,
-    title: &'static str,
-    subtitle: &'static str,
-    image: Option<Arc<gpui::RenderImage>>,
-    placeholder: impl Into<SharedString>,
-    color: impl Into<Rgba>,
-    controls: Div,
-) -> Div {
-    let color: Rgba = color.into();
-    let mut area = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w_full()
-        .h(px(150.))
-        .rounded(px(6.))
-        .bg(theme::bg())
-        .overflow_hidden();
-    area = match image {
-        Some(image) => area.child(img(image).object_fit(ObjectFit::Contain).w_full().h_full()),
-        None => area.child(widgets::faint(placeholder)),
-    };
+fn stage_card(index: usize, view: StageView, cx: &mut Context<VisualApp>) -> Div {
+    let StageView {
+        title,
+        subtitle,
+        image,
+        placeholder,
+        color,
+        controls,
+    } = view;
     div()
         .flex()
         .flex_col()
@@ -350,37 +469,101 @@ fn stage_card(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(20.))
-                        .h(px(20.))
-                        .rounded(px(5.))
-                        .bg(theme::panel_soft())
-                        .text_xs()
-                        .text_color(color)
-                        .child(format!("{number}")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(title),
-                        )
-                        .child(widgets::faint(subtitle).truncate()),
-                ),
+                .child(stage_header(index + 1, title, subtitle, color))
+                .child(icon_button(
+                    "⤢",
+                    format!("pipeline-focus-{index}"),
+                    cx.listener(move |this, _, _, cx| this.toggle_pipeline_focus(index, cx)),
+                )),
         )
-        .child(area)
+        .child(image_area(image, placeholder, 150.0))
         .child(controls)
+}
+
+fn stage_header(number: usize, title: &'static str, subtitle: &'static str, color: Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(20.))
+                .h(px(20.))
+                .rounded(px(5.))
+                .bg(theme::panel_soft())
+                .text_xs()
+                .text_color(color)
+                .child(format!("{number}")),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text())
+                        .child(title)
+                        .truncate(),
+                )
+                .child(widgets::faint(subtitle).truncate()),
+        )
+}
+
+fn image_area(
+    image: Option<Arc<gpui::RenderImage>>,
+    placeholder: String,
+    height: f32,
+) -> Div {
+    let mut area = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(height))
+        .rounded(px(6.))
+        .bg(theme::bg())
+        .overflow_hidden();
+    area = match image {
+        Some(image) => area.child(img(image).object_fit(ObjectFit::Contain).w_full().h_full()),
+        None => area.child(widgets::faint(placeholder)),
+    };
+    area
+}
+
+fn icon_button(
+    icon: &'static str,
+    id: String,
+    handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::panel_soft())
+        .text_sm()
+        .text_color(theme::muted())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::panel_hi()).text_color(theme::text()))
+        .on_click(handler)
+        .child(icon)
 }
 
 fn frame_controls(
