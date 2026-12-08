@@ -44,6 +44,34 @@ def _check_model(spec, model):
         raise ValueError('Checkpoint task does not match registry task')
 
 
+# Часть исходных весов RF-DETR хранит только состояние модели: в
+# `rf-detr-large-2026.pth` и `rf-detr-seg-*.pt` нет `args`/`model_config`,
+# поэтому `from_checkpoint` не может восстановить ни класс, ни разрешение.
+_LEGACY_CHECKPOINT_ERROR = "records no 'args'"
+
+
+def _load_checkpoint(spec, path, device):
+    """Создать модель по checkpoint'у, включая веса без обученных аргументов.
+
+    Полный checkpoint восстанавливает класс и настройки через
+    `RFDETR.from_checkpoint`. Для исходных весов без аргументов класс берётся
+    из реестра, а файл передаётся конструктору как `pretrain_weights`; так
+    рабочие веса остаются теми же, но архитектура и разрешение заданы явно.
+    """
+    module = _provider()
+    try:
+        return module.RFDETR.from_checkpoint(str(path), device=device)
+    except ValueError as exc:
+        if _LEGACY_CHECKPOINT_ERROR not in str(exc):
+            raise
+        if spec is None or not spec.constructor:
+            raise
+        constructor = getattr(module, spec.constructor, None)
+        if constructor is None:
+            raise
+        return constructor(pretrain_weights=str(path), device=device)
+
+
 class RFDETRBackend:
     def download(self, spec):
         _require(spec, 'download')
@@ -75,7 +103,8 @@ class RFDETRBackend:
             raise ValueError('epochs, batch and image_size must be positive')
         if not initial.checkpoint.is_file():
             raise FileNotFoundError(initial.checkpoint)
-        module = _provider()
+        # Версия SDK проверяется до создания каталога запуска.
+        _provider()
         configs = importlib.import_module('rfdetr.config')
         model_config = getattr(configs, spec.constructor + 'Config')()
         divisor = model_config.patch_size * model_config.num_windows
@@ -106,7 +135,7 @@ class RFDETRBackend:
         try:
             record['dataset'] = stage_dataset(dataset, directory / 'dataset')
             persist()
-            model = module.RFDETR.from_checkpoint(str(initial.checkpoint), device=config.device)
+            model = _load_checkpoint(spec, initial.checkpoint, config.device)
             _check_model(spec, model)
             model.train(**args)
             best, last = directory / 'checkpoint_best_total.pth', directory / 'last.ckpt'
@@ -147,7 +176,7 @@ class RFDETRPredictor:
 
     def _load_model(self):
         if self.model is None:
-            model = _provider().RFDETR.from_checkpoint(str(self.artifacts.checkpoint), device=self.device)
+            model = _load_checkpoint(self.spec, self.artifacts.checkpoint, self.device)
             _check_model(self.spec, model)
             self.model = model
 

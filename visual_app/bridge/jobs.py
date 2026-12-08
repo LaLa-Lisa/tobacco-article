@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from events import Progress, training_parser
+from providers import blocker as provider_blocker
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 MAX_IMAGES = 32
@@ -37,6 +38,11 @@ def _spec(model_id: str):
     if spec is None:
         raise KeyError(f"Model {model_id!r} is not in MODELS_REGESTRY")
     return spec
+
+
+def unavailable_reason(spec, operation: str) -> str | None:
+    """Причина недоступности: ограничение реестра или отсутствующий провайдер."""
+    return spec.unavailable_reason(operation) or provider_blocker(spec)
 
 
 def _number(value, digits: int = 4):
@@ -168,7 +174,7 @@ def train(payload: dict, progress: Progress, tap) -> dict:
 
     config = payload.get("config") or {}
     spec = _spec(payload["model_id"])
-    reason = spec.unavailable_reason("train")
+    reason = unavailable_reason(spec, "train")
     if reason:
         raise RuntimeError(f"{spec.id}: {reason}")
 
@@ -291,7 +297,7 @@ def measure_fps(payload: dict, progress: Progress, tap) -> dict:
 
     config = payload.get("config") or {}
     spec = _spec(payload["model_id"])
-    reason = spec.unavailable_reason("predict")
+    reason = unavailable_reason(spec, "predict")
     if reason:
         raise RuntimeError(f"{spec.id}: {reason}")
 
@@ -480,7 +486,7 @@ def predict(payload: dict, progress: Progress, tap) -> dict:
 
     config = payload.get("config") or {}
     spec = _spec(payload["model_id"])
-    reason = spec.unavailable_reason("predict")
+    reason = unavailable_reason(spec, "predict")
     if reason:
         raise RuntimeError(f"{spec.id}: {reason}")
     if spec.task == "prompt_segment":

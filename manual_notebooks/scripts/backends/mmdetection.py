@@ -26,7 +26,13 @@ CHECKPOINT_BASE = 'https://download.openmmlab.com/mmdetection'
 
 
 def _provider():
-    import mmdet
+    try:
+        import mmdet
+    except ImportError as exc:
+        raise ImportError(
+            'Install mmdet==3.3.0 with mmcv 2.1 into a separate Python 3.11 '
+            'environment (see manual_notebooks/README.md)'
+        ) from exc
     if mmdet.__version__ != '3.3.0':
         raise RuntimeError(f'Expected mmdet==3.3.0, found {mmdet.__version__}')
     return mmdet

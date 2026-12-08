@@ -65,6 +65,8 @@ class RFDETRTest(unittest.TestCase):
                              confidence=np.array([0.8]), class_id=np.array([0]), mask=None))
         model.train = Mock()
         provider = SimpleNamespace(RFDETR=SimpleNamespace(from_checkpoint=Mock(return_value=model)))
+        # Конкретный класс нужен для checkpoint'ов без обученных аргументов.
+        setattr(provider, spec.constructor, Mock(return_value=model))
         config = SimpleNamespace(model_fields={'num_workers': None, 'run_test': None})
         configs = SimpleNamespace(TrainConfig=config, SegmentationTrainConfig=config)
         setattr(configs, spec.constructor + 'Config', lambda: SimpleNamespace(patch_size=12 if spec.task == 'segment' else 16, num_windows=1 if spec.id == 'rf-detr-seg-n' else 2))
@@ -216,6 +218,53 @@ class RFDETRTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.backend.train(self.spec, self.artifacts, dataset, TrainConfig())
         self.assertFalse(cmn.TRAINED_WEIGHTS_DIR.exists())
+
+    def test_legacy_checkpoint_uses_registry_class(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-n']
+        checkpoint = self.root / spec.checkpoint
+        checkpoint.write_bytes(b'weights')
+        _, provider = self.provider(spec)
+        provider.RFDETR.from_checkpoint.side_effect = ValueError(
+            f"Checkpoint {str(checkpoint)!r} records no 'args' or 'model_config' — "
+            "as last.ckpt and checkpoint_<epoch>.ckpt from rfdetr 1.11.0 and earlier are"
+        )
+        predictor = self.backend.load(spec, ModelArtifacts(checkpoint))
+        self.assertEqual(predictor.predict(Image.new('RGB', (20, 10)))[0].boxes_xyxy.shape, (1, 4))
+        provider.RFDETRSegNano.assert_called_once_with(
+            pretrain_weights=str(checkpoint), device='cpu'
+        )
+
+    def test_legacy_checkpoint_training_uses_registry_class(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-n']
+        checkpoint = self.root / spec.checkpoint
+        checkpoint.write_bytes(b'weights')
+        dataset = self.dataset('segment', '0 0.1 0.1 0.9 0.1 0.5 0.9')
+        model, provider = self.provider(spec)
+        provider.RFDETR.from_checkpoint.side_effect = ValueError(
+            f"Checkpoint {str(checkpoint)!r} records no 'args' or 'model_config'"
+        )
+        def train(**args):
+            directory = Path(args['output_dir'])
+            for name in ('checkpoint_best_total.pth', 'last.ckpt'):
+                (directory / name).write_bytes(b'trained')
+            (directory / 'training_config.json').write_text('{}')
+        model.train.side_effect = train
+        run = self.backend.train(
+            spec, ModelArtifacts(checkpoint), dataset, TrainConfig(image_size=384)
+        )
+        provider.RFDETRSegNano.assert_called_once_with(
+            pretrain_weights=str(checkpoint), device='cpu'
+        )
+        self.assertEqual(run.best_artifacts.checkpoint.name, 'checkpoint_best_total.pth')
+
+    def test_other_checkpoint_errors_are_not_hidden(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-n']
+        _, provider = self.provider(spec)
+        provider.RFDETR.from_checkpoint.side_effect = ValueError('boom')
+        with self.assertRaises(ValueError) as raised:
+            self.backend.load(spec, self.artifacts).predict(Image.new('RGB', (20, 10)))
+        self.assertIn('boom', str(raised.exception))
+        provider.RFDETRSegNano.assert_not_called()
 
     def test_options_merge(self):
         config = TrainConfig(options={'num_workers': 4}, backend_options={'rfdetr': {'num_workers': 0}})

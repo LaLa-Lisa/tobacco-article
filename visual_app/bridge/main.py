@@ -27,6 +27,10 @@ ROOT = APP_DIR.parent
 NOTEBOOKS_DIR = ROOT / "manual_notebooks"
 if str(NOTEBOOKS_DIR) not in sys.path:
     sys.path.insert(0, str(NOTEBOOKS_DIR))
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+
+from providers import blocker as provider_blocker  # noqa: E402
 
 _VERSION_PACKAGES = ("torch", "ultralytics", "rfdetr", "mmdet", "numpy", "psutil", "Pillow")
 # Последние замеры FPS, сохранённые bridge/jobs.py, показываются на вкладке «Модели».
@@ -410,19 +414,24 @@ def _model_entry(spec, cmn, fps_entries: dict) -> dict:
         ),
         None,
     )
+    # Адаптер может быть недоступен в выбранном интерпретаторе: тогда модель
+    # не запускается, даже если реестр заявляет операцию.
+    missing = provider_blocker(spec)
+    train_blocker = spec.unavailable_reason("train") or missing
+    predict_blocker = spec.unavailable_reason("predict") or missing
     return {
         "id": spec.id,
         "backend": spec.backend,
         "task": spec.task,
         "checkpoint": spec.checkpoint,
         "note": spec.note,
-        "trainable": spec.unavailable_reason("train") is None,
-        "predictable": spec.unavailable_reason("predict") is None,
+        "trainable": train_blocker is None,
+        "predictable": predict_blocker is None,
         "trained": trained is not None,
         "trained_path": str(trained.checkpoint) if trained is not None else None,
         "pretrained": bool(pretrained is not None and _exists(pretrained)),
-        "train_blocker": spec.unavailable_reason("train"),
-        "predict_blocker": spec.unavailable_reason("predict"),
+        "train_blocker": train_blocker,
+        "predict_blocker": predict_blocker,
         "metric": metric,
         "fps": fps_entries.get(spec.id),
         # Полная история нужна странице просмотра модели; карточка берёт
