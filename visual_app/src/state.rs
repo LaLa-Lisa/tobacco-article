@@ -595,6 +595,8 @@ pub struct Settings {
     pub predict_conf: u32,
     /// Отмеченные модели; выбор переживает перезапуск приложения.
     pub selected_models: Vec<String>,
+    /// Детектор табака на странице «Пайплайн».
+    pub pipeline_model: Option<String>,
     /// Пороги и очистка конвейера маски сорняков (страница «Пайплайн»).
     pub pipeline: crate::pipeline::PipelineParams,
 }
@@ -618,6 +620,7 @@ impl Default for Settings {
             fps_warmup: 10,
             predict_conf: 25,
             selected_models: Vec::new(),
+            pipeline_model: None,
             pipeline: crate::pipeline::PipelineParams::default(),
         }
     }
@@ -1277,6 +1280,7 @@ mod tests {
     fn pipeline_parameters_survive_a_json_round_trip() {
         let settings = Settings {
             pipeline: crate::pipeline::PipelineParams {
+                conf: 0.4,
                 h_min: 40,
                 h_max: 80,
                 s_min: 50,
@@ -1289,6 +1293,7 @@ mod tests {
         };
         let raw = serde_json::to_string(&settings).unwrap();
         let restored: Settings = serde_json::from_str(&raw).unwrap();
+        assert_eq!(restored.pipeline.conf, 0.4);
         assert_eq!(restored.pipeline.h_min, 40);
         assert_eq!(restored.pipeline.h_max, 80);
         assert_eq!(restored.pipeline.s_min, 50);

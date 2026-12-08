@@ -1,11 +1,11 @@
-//! Конвейер маски сорняков: рамки табака → защитная область → HSV → сорняки.
+//! Конвейер маски сорняков: детектор табака → защитная область → HSV → сорняки.
 //!
-//! Страница «Пайплайн» считает этапы локально, без Python: кадр, рамки из
-//! разметки, защитная маска, HSV-растительность и итоговая маска сорняков
-//! собираются в фоне и приходят в интерфейс готовыми текстурами. Формулы
-//! метрик повторяют `manual_notebooks/scripts/weed_masks.py`.
+//! Страница «Пайплайн» показывает пять кадров одного этапа: исходный кадр,
+//! детекции выбранной модели, защитную область, HSV-растительность и итоговую
+//! маску сорняков. Детекции приходят из Python-моста, а все маски считаются
+//! локально; это позволяет двигать пороги без повторного запуска модели.
+//! Формулы метрик повторяют `manual_notebooks/scripts/weed_masks.py`.
 
-use std::fs;
 use std::path::Path;
 
 use image::{DynamicImage, Rgba, RgbaImage, imageops::FilterType};
@@ -13,11 +13,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::dataset::{self, DatasetImage, PreviewImage};
 
-/// Длинная сторона панели: четыре этапа рисуются рядом, больше не нужно.
+/// Длинная сторона панели: пять этапов рисуются рядом, больше не нужно.
 pub const STAGE_MAX_SIDE: u32 = 820;
 /// Значение маски табака и сорняка в семантической разметке.
 pub const CLASS_TOBACCO: u8 = 1;
 pub const CLASS_WEED: u8 = 2;
+/// Порог, с которым мост возвращает детекции: интерфейс фильтрует их ползунком.
+pub const MIN_DETECTION_CONF: f32 = 0.01;
+/// Порог уверенности детектора по умолчанию.
+pub const DEFAULT_CONF: f32 = 0.25;
 
 const PROTECTION_RGBA: [u8; 3] = [248, 113, 113];
 const VEGETATION_RGBA: [u8; 3] = [74, 222, 128];
@@ -31,6 +35,8 @@ const WEEDS_ALPHA: f32 = 0.55;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PipelineParams {
+    /// Порог уверенности детектора: ниже него рамка не попадает в защиту.
+    pub conf: f32,
     pub h_min: u8,
     pub h_max: u8,
     pub s_min: u8,
@@ -45,6 +51,7 @@ pub struct PipelineParams {
 impl Default for PipelineParams {
     fn default() -> Self {
         Self {
+            conf: DEFAULT_CONF,
             h_min: 35,
             h_max: 85,
             s_min: 40,
@@ -57,11 +64,16 @@ impl Default for PipelineParams {
 }
 
 impl PipelineParams {
-    /// Приводит значения к допустимым границам OpenCV HSV.
+    /// Приводит значения к допустимым границам OpenCV HSV и порога детектора.
     pub fn sanitized(self) -> Self {
         let h_min = self.h_min.min(179);
         let h_max = self.h_max.min(179).max(h_min);
         Self {
+            conf: if self.conf.is_finite() {
+                self.conf.clamp(MIN_DETECTION_CONF, 0.99)
+            } else {
+                DEFAULT_CONF
+            },
             h_min,
             h_max,
             s_min: self.s_min.min(255),
@@ -71,44 +83,50 @@ impl PipelineParams {
             filter_contours: self.filter_contours,
         }
     }
-
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Preset {
-    Narrow,
-    Default,
-    Wide,
+/// Одна детекция модели в координатах исходного кадра.
+#[derive(Clone, Debug)]
+pub struct DetectorBox {
+    pub class_id: i64,
+    pub label: String,
+    pub score: f32,
+    /// xyxy в пикселях исходного изображения.
+    pub xyxy: [f32; 4],
 }
 
-impl Preset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Preset::Narrow => "Узкий",
-            Preset::Default => "Текущий",
-            Preset::Wide => "Широкий",
-        }
+/// Ответ детектора для одного кадра; порог применяется локально при отрисовке.
+#[derive(Clone, Debug, Default)]
+pub struct DetectorOutput {
+    pub model_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub boxes: Vec<DetectorBox>,
+    pub device: String,
+    pub weights_kind: String,
+    pub elapsed_s: f32,
+}
+
+impl DetectorOutput {
+    /// Рамки табака не ниже порога. Мост возвращает детекции при минимальном
+    /// пороге, поэтому ползунок уверенности не перезапускает модель.
+    pub fn tobacco_boxes(&self, conf: f32) -> Vec<&DetectorBox> {
+        self.boxes
+            .iter()
+            .filter(|item| is_tobacco(item) && item.score >= conf)
+            .collect()
     }
 
-    pub fn params(self) -> PipelineParams {
-        match self {
-            Preset::Narrow => PipelineParams {
-                h_min: 40,
-                h_max: 80,
-                s_min: 50,
-                v_min: 50,
-                ..PipelineParams::default()
-            },
-            Preset::Default => PipelineParams::default(),
-            Preset::Wide => PipelineParams {
-                h_min: 25,
-                h_max: 95,
-                s_min: 30,
-                v_min: 30,
-                ..PipelineParams::default()
-            },
-        }
+    /// Сколько детекций останется после порога.
+    pub fn count_at(&self, conf: f32) -> usize {
+        self.tobacco_boxes(conf).len()
     }
+}
+
+fn is_tobacco(item: &DetectorBox) -> bool {
+    // Датасет содержит один класс — tobacco. Для провайдеров без имён классов
+    // достаточно номера 0; чужие классы COCO-моделей сюда не попадают.
+    item.class_id == 0 && (item.label.is_empty() || item.label.eq_ignore_ascii_case("tobacco"))
 }
 
 /// Изображение выборки, на котором показываются этапы.
@@ -181,13 +199,13 @@ pub struct StageStats {
 #[derive(Debug)]
 pub struct StageSet {
     pub frame: PreviewImage,
+    pub detection: PreviewImage,
     pub protection: PreviewImage,
     pub vegetation: PreviewImage,
     pub weeds: PreviewImage,
     pub width: u32,
     pub height: u32,
     pub stats: StageStats,
-    pub params: PipelineParams,
 }
 
 impl StageSet {
@@ -195,6 +213,7 @@ impl StageSet {
     pub fn textures(&self) -> Vec<std::sync::Arc<gpui::RenderImage>> {
         vec![
             self.frame.image.clone(),
+            self.detection.image.clone(),
             self.protection.image.clone(),
             self.vegetation.image.clone(),
             self.weeds.image.clone(),
@@ -202,94 +221,17 @@ impl StageSet {
     }
 }
 
-/// Один этап конвейера для схемы и подписей.
-pub struct StageInfo {
-    pub title: &'static str,
-    pub short: &'static str,
-    pub detail: &'static str,
-    pub formula: &'static str,
-}
-
-pub const STAGES: [StageInfo; 5] = [
-    StageInfo {
-        title: "Кадр",
-        short: "RGB в исходном разрешении",
-        detail: "Изображение поля или плантации табака. Все координаты этапов \
-                 остаются в пикселях исходного кадра: рамки, защитная область и \
-                 маска сорняков не масштабируются обратно вручную.",
-        formula: "I(x, y) ∈ [0, 255]³",
-    },
-    StageInfo {
-        title: "Детектор табака",
-        short: "рамки класса tobacco",
-        detail: "Детектор ищет целые растения табака. В интерфейсе показываются \
-                 рамки из разметки (как в демонстрационном прогоне): веса модели в \
-                 репозитории могут отсутствовать. Порог уверенности — 0.25, вход — \
-                 1024 px; ниже порога рамка не попадает в защиту.",
-        formula: "B = {b : score(b) ≥ τ}, τ = 0.25",
-    },
-    StageInfo {
-        title: "Защитная область",
-        short: "объединение рамок с отступом",
-        detail: "Рамки объединяются в бинарную маску P и расширяются на p пикселей \
-                 с каждой стороны. Всё, что попало в P, запрещено считать сорняком: \
-                 это цена защиты табака. Отступ p хранится в конфигурации.",
-        formula: "P = ⋃_{b ∈ B} dilate(b, p)",
-    },
-    StageInfo {
-        title: "HSV-растительность",
-        short: "цветовой порог OpenCV",
-        detail: "Кадр переводится в HSV (H — 0…179, S и V — 0…255). Пиксель \
-                 считается растительностью, если все три канала попадают в \
-                 включительные границы. Порог фиксирован и настраивается ползунками.",
-        formula: "V = {x : H(x) ∈ [h₀, h₁], S(x) ≥ s₀, V(x) ≥ v₀}",
-    },
-    StageInfo {
-        title: "Маска сорняков",
-        short: "растительность минус защита",
-        detail: "Из маски растительности вычитается защитная область; мелкие \
-                 контуры удаляются фильтром площади. Это итоговый результат \
-                 конвейера — его сравнивают с эталонной маской сорняков.",
-        formula: "W = V ∧ ¬P, |C| ≥ A_min",
-    },
-];
-
-/// Вариант абляции: что включено и зачем он нужен.
-pub struct VariantInfo {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub detail: &'static str,
-}
-
-pub const VARIANTS: [VariantInfo; 4] = [
-    VariantInfo {
-        id: "hsv_only",
-        title: "Только HSV",
-        detail: "Растительность по цвету, без вычитания защиты. Диагностический \
-                 контроль: показывает, сколько табака HSV ошибочно считает сорняком.",
-    },
-    VariantInfo {
-        id: "crop_exclusion_only",
-        title: "Только защита",
-        detail: "Всё вне рамок табака считается потенциальным сорняком. Проверяет \
-                 вклад одного детектора, без цветового порога.",
-    },
-    VariantInfo {
-        id: "hsv_crop_exclusion",
-        title: "HSV + защита",
-        detail: "Основной вариант: растительность по HSV минус защитные области. \
-                 Здесь детектор и цветовой порог работают вместе.",
-    },
-    VariantInfo {
-        id: "final_contour_filtering",
-        title: "HSV + защита + контуры",
-        detail: "Итоговый вариант: к основному добавляется удаление контуров \
-                 меньше A_min пикселей. Убирает мелкие цветовые выбросы.",
-    },
-];
-
 /// Отрисовка этапов; вызывается в фоновом потоке.
-pub fn render(sample: &PipelineSample, params: PipelineParams) -> Result<StageSet, String> {
+///
+/// `detections` — ответ выбранной модели для этого кадра. Если он ещё не
+/// пришёл, кадр и HSV-панели всё равно считаются, а защита и маска сорняков
+/// остаются пустыми. `mask_only` переключает HSV-панель на чёрно-белую маску.
+pub fn render(
+    sample: &PipelineSample,
+    params: PipelineParams,
+    detections: Option<&DetectorOutput>,
+    mask_only: bool,
+) -> Result<StageSet, String> {
     let params = params.sanitized();
     let source = image::open(&sample.item.image)
         .map_err(|error| format!("Не удалось открыть {}: {error}", sample.item.image.display()))?;
@@ -309,17 +251,25 @@ pub fn render(sample: &PipelineSample, params: PipelineParams) -> Result<StageSe
     let padding = (params.padding as f32 * scale).round() as u32;
     let min_area = ((params.min_area as f32) * scale * scale).round().max(1.0) as u32;
 
-    let boxes = read_boxes(sample.item.label.as_deref(), width, height);
+    let boxes = detections
+        .map(|output| detector_boxes(output, width, height, params.conf))
+        .unwrap_or_default();
     let mut protection = vec![false; (width * height) as usize];
     for (x0, y0, x1, y1) in &boxes {
         fill_protection(&mut protection, width, height, *x0, *y0, *x1, *y1, padding);
     }
     let vegetation = vegetation_mask(&base, &params);
-    let mut weeds: Vec<bool> = vegetation
-        .iter()
-        .zip(protection.iter())
-        .map(|(veg, prot)| *veg && !prot)
-        .collect();
+    // Без детекций защитной области нет: показывать растительность как итоговую
+    // маску сорняков было бы неверно.
+    let mut weeds: Vec<bool> = if detections.is_some() {
+        vegetation
+            .iter()
+            .zip(protection.iter())
+            .map(|(veg, prot)| *veg && !prot)
+            .collect()
+    } else {
+        vec![false; vegetation.len()]
+    };
     let (kept_components, removed_components) = if params.filter_contours {
         filter_components(&mut weeds, width, height, min_area)
     } else {
@@ -340,17 +290,21 @@ pub fn render(sample: &PipelineSample, params: PipelineParams) -> Result<StageSe
         removed_components,
     );
 
-    let frame = dataset::preview_from_rgba(draw_boxes(&base, &boxes), source_width, source_height);
+    let frame = dataset::preview_from_rgba(base.clone(), source_width, source_height);
+    let detection_panel =
+        dataset::preview_from_rgba(draw_boxes(&base, &boxes), source_width, source_height);
     let protection_panel = dataset::preview_from_rgba(
         overlay(&base, &protection, PROTECTION_RGBA, PROTECTION_ALPHA),
         source_width,
         source_height,
     );
-    let vegetation_panel = dataset::preview_from_rgba(
-        overlay(&base, &vegetation, VEGETATION_RGBA, VEGETATION_ALPHA),
-        source_width,
-        source_height,
-    );
+    let vegetation_canvas = if mask_only {
+        binary_mask(&vegetation, width, height)
+    } else {
+        overlay(&base, &vegetation, VEGETATION_RGBA, VEGETATION_ALPHA)
+    };
+    let vegetation_panel =
+        dataset::preview_from_rgba(vegetation_canvas, source_width, source_height);
     let weeds_panel = dataset::preview_from_rgba(
         overlay(&base, &weeds, WEEDS_RGBA, WEEDS_ALPHA),
         source_width,
@@ -359,13 +313,13 @@ pub fn render(sample: &PipelineSample, params: PipelineParams) -> Result<StageSe
 
     Ok(StageSet {
         frame,
+        detection: detection_panel,
         protection: protection_panel,
         vegetation: vegetation_panel,
         weeds: weeds_panel,
         width,
         height,
         stats,
-        params,
     })
 }
 
@@ -377,56 +331,33 @@ fn scaled_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     )
 }
 
-/// Рамки YOLO (нормализованные) в пикселях предпросмотра; класс 0 — табак.
-fn read_boxes(label: Option<&Path>, width: u32, height: u32) -> Vec<(f32, f32, f32, f32)> {
-    let Some(label) = label else {
-        return Vec::new();
-    };
-    let Ok(text) = fs::read_to_string(label) else {
-        return Vec::new();
-    };
-    let (w, h) = (width as f32, height as f32);
-    let mut boxes = Vec::new();
-    for line in text.lines() {
-        let values: Vec<f32> = line
-            .split_whitespace()
-            .filter_map(|value| value.parse::<f32>().ok())
-            .collect();
-        if values.len() < 5 {
-            continue;
-        }
-        let class = values[0].round() as i64;
-        if class != 0 {
-            continue;
-        }
-        if values.len() == 5 {
-            let (cx, cy, bw, bh) = (values[1], values[2], values[3], values[4]);
-            if bw <= 0.0 || bh <= 0.0 {
-                continue;
+/// Рамки детектора в пикселях предпросмотра, уже отфильтрованные по порогу.
+fn detector_boxes(
+    output: &DetectorOutput,
+    width: u32,
+    height: u32,
+    conf: f32,
+) -> Vec<(f32, f32, f32, f32)> {
+    let source_width = output.width.max(1) as f32;
+    let source_height = output.height.max(1) as f32;
+    let sx = width as f32 / source_width;
+    let sy = height as f32 / source_height;
+    output
+        .tobacco_boxes(conf)
+        .into_iter()
+        .filter_map(|item| {
+            let [x0, y0, x1, y1] = item.xyxy;
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                return None;
             }
-            boxes.push((
-                (cx - bw / 2.0) * w,
-                (cy - bh / 2.0) * h,
-                (cx + bw / 2.0) * w,
-                (cy + bh / 2.0) * h,
-            ));
-        } else {
-            let mut min_x = f32::MAX;
-            let mut min_y = f32::MAX;
-            let mut max_x = f32::MIN;
-            let mut max_y = f32::MIN;
-            for pair in values[1..].chunks_exact(2) {
-                min_x = min_x.min(pair[0] * w);
-                min_y = min_y.min(pair[1] * h);
-                max_x = max_x.max(pair[0] * w);
-                max_y = max_y.max(pair[1] * h);
+            let (left, right) = (x0.min(x1) * sx, x0.max(x1) * sx);
+            let (top, bottom) = (y0.min(y1) * sy, y0.max(y1) * sy);
+            if right <= left || bottom <= top {
+                return None;
             }
-            if max_x > min_x && max_y > min_y {
-                boxes.push((min_x, min_y, max_x, max_y));
-            }
-        }
-    }
-    boxes
+            Some((left, top, right, bottom))
+        })
+        .collect()
 }
 
 fn fill_protection(
@@ -687,6 +618,18 @@ fn overlay(base: &RgbaImage, mask: &[bool], color: [u8; 3], alpha: f32) -> RgbaI
     canvas
 }
 
+/// Чёрно-белая маска: белое — пиксель проходит HSV-порог, чёрное — нет.
+fn binary_mask(mask: &[bool], width: u32, height: u32) -> RgbaImage {
+    let mut canvas = RgbaImage::new(width, height);
+    for (index, on) in mask.iter().enumerate() {
+        let value = if *on { 255 } else { 0 };
+        let x = index as u32 % width.max(1);
+        let y = index as u32 / width.max(1);
+        canvas.put_pixel(x, y, Rgba([value, value, value, 255]));
+    }
+    canvas
+}
+
 fn put(canvas: &mut RgbaImage, x: u32, y: u32, color: Rgba<u8>) {
     if x < canvas.width() && y < canvas.height() {
         canvas.put_pixel(x, y, color);
@@ -714,6 +657,7 @@ mod tests {
     #[test]
     fn params_are_clamped_and_ordered() {
         let params = PipelineParams {
+            conf: 2.0,
             h_min: 200,
             h_max: 10,
             s_min: 255,
@@ -721,6 +665,7 @@ mod tests {
             ..PipelineParams::default()
         }
         .sanitized();
+        assert_eq!(params.conf, 0.99);
         assert_eq!(params.h_min, 179);
         assert_eq!(params.h_max, 179);
         assert_eq!(params.s_min, 255);
@@ -755,6 +700,49 @@ mod tests {
         assert!(mask[0]);
         assert!(mask[5 * 10 + 5]);
         assert!(!mask[9 * 10 + 9]);
+    }
+
+    #[test]
+    fn detector_boxes_are_filtered_by_class_and_confidence() {
+        let output = DetectorOutput {
+            model_id: "yolov8n".into(),
+            width: 100,
+            height: 100,
+            boxes: vec![
+                DetectorBox {
+                    class_id: 0,
+                    label: "tobacco".into(),
+                    score: 0.8,
+                    xyxy: [10.0, 10.0, 40.0, 40.0],
+                },
+                DetectorBox {
+                    class_id: 0,
+                    label: "tobacco".into(),
+                    score: 0.2,
+                    xyxy: [50.0, 50.0, 80.0, 80.0],
+                },
+                DetectorBox {
+                    class_id: 1,
+                    label: "person".into(),
+                    score: 0.9,
+                    xyxy: [0.0, 0.0, 10.0, 10.0],
+                },
+            ],
+            ..DetectorOutput::default()
+        };
+        let boxes = detector_boxes(&output, 200, 200, 0.25);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0], (20.0, 20.0, 80.0, 80.0));
+        assert_eq!(output.count_at(0.25), 1);
+    }
+
+    #[test]
+    fn binary_mask_is_black_and_white() {
+        let mask = vec![true, false, true, false];
+        let image = binary_mask(&mask, 2, 2);
+        assert_eq!(image.get_pixel(0, 0)[0], 255);
+        assert_eq!(image.get_pixel(1, 0)[0], 0);
+        assert_eq!(image.get_pixel(0, 1)[0], 255);
     }
 
     #[test]

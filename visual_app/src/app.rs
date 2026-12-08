@@ -21,7 +21,7 @@ use crate::pages::{
     charts_page, dataset_page, fps_page, model_detail_page, models_page, pipeline_page,
     training_page,
 };
-use crate::pipeline::{self, PipelineParams, PipelineSamples, Preset, StageSet};
+use crate::pipeline::{self, DetectorBox, DetectorOutput, PipelineParams, PipelineSamples, StageSet};
 use crate::state::{
     Action, DeviceCatalog, DeviceState, Discovery, DiscoveryState, JobState, ModelInfo, Page,
     Phase, PredictionSummary, Settings, batch_targets,
@@ -118,6 +118,24 @@ pub struct PipelineState {
     pub stage_error: Option<String>,
     /// Поколение отрисовки: ответы старых запросов отбрасываются.
     pub generation: u64,
+    /// Выбранная модель детектора табака.
+    pub detector_model: Option<String>,
+    pub detector_menu_open: bool,
+    /// Детекции выбранной модели для текущего кадра.
+    pub detections: Option<DetectorOutput>,
+    pub detection_loading: bool,
+    pub detection_error: Option<String>,
+    pub detection_stage: String,
+    pub detection_detail: String,
+    pub detection_fraction: f32,
+    /// Поколение инференса: старые процессы и их ответы не применяются.
+    pub detection_generation: u64,
+    /// Процесс инференса, который можно остановить при смене кадра.
+    pub detection_child: Option<Arc<Mutex<std::process::Child>>>,
+    /// Готовые детекции по (модель, кадр): повторное открытие кадра мгновенно.
+    pub detection_cache: HashMap<(String, String), DetectorOutput>,
+    /// Показывать чёрно-белую HSV-маску вместо наложения на кадр.
+    pub hsv_mask_only: bool,
 }
 
 impl Default for PipelineState {
@@ -130,6 +148,18 @@ impl Default for PipelineState {
             stage_loading: false,
             stage_error: None,
             generation: 0,
+            detector_model: None,
+            detector_menu_open: false,
+            detections: None,
+            detection_loading: false,
+            detection_error: None,
+            detection_stage: String::new(),
+            detection_detail: String::new(),
+            detection_fraction: 0.0,
+            detection_generation: 0,
+            detection_child: None,
+            detection_cache: HashMap::new(),
+            hsv_mask_only: false,
         }
     }
 }
@@ -303,7 +333,10 @@ impl VisualApp {
                         self.pipeline.index = 0;
                         self.pipeline.stage_loading = true;
                         self.pipeline.stage_error = None;
-                        self.request_pipeline_stages(cx);
+                        self.reset_pipeline_detections();
+                        if !self.ensure_pipeline_detector(cx) {
+                            self.request_pipeline_stages(cx);
+                        }
                     }
                     Err(message) => {
                         self.pipeline.load = PipelineLoad::Failed(message);
@@ -329,9 +362,15 @@ impl VisualApp {
                         self.pipeline.stage_error = None;
                         self.pipeline.stages = Some(stages);
                     }
-                    Err(message) => self.pipeline.stage_error = Some(message),
+                    Err(message) => {
+                        self.clear_pipeline_stages(cx);
+                        self.pipeline.stage_error = Some(message);
+                    }
                 }
                 true
+            }
+            AppEvent::PipelineDetection { generation, event } => {
+                self.handle_pipeline_detection(generation, event, cx)
             }
             AppEvent::Figure { key, result } => {
                 match result {
@@ -394,6 +433,11 @@ impl VisualApp {
             self.ensure_viewer_loaded(cx);
             self.sync_gallery_previews(cx);
         }
+        if self.page == Page::Pipeline {
+            // Реестр мог загрузиться уже после открытия вкладки: без него
+            // список детекторов был пуст.
+            self.ensure_pipeline_detector(cx);
+        }
     }
 
     /// Убирает выбранный запуск, если реестр перечитан и такого прогона больше нет.
@@ -430,6 +474,10 @@ impl VisualApp {
                 self.devices = DeviceState::Ready(catalog);
             }
             Err(message) => self.devices = DeviceState::Failed(message),
+        }
+        if self.page == Page::Pipeline && self.pipeline.detections.is_none() {
+            // После появления устройств можно запустить отложенный детектор.
+            self.ensure_pipeline_detector(cx);
         }
         cx.notify();
         true
@@ -1252,6 +1300,15 @@ impl VisualApp {
 
     // --- страница «Пайплайн» ---
 
+    /// Модели, которые можно выбрать детектором табака: обученные на текущем
+    /// датасете и поддерживающие инференс.
+    pub fn pipeline_detector_models(&self) -> Vec<&ModelInfo> {
+        self.models
+            .iter()
+            .filter(|model| model.task == "detect" && model.predictable && model.trained)
+            .collect()
+    }
+
     /// Загружает выборку при первом открытии вкладки и перечитывает её, если
     /// путь просмотра датасета успели сменить на вкладке «Датасет».
     pub fn ensure_pipeline_loaded(&mut self, cx: &mut Context<Self>) {
@@ -1266,11 +1323,14 @@ impl VisualApp {
         };
         if !same {
             self.load_pipeline_samples(cx);
+        } else if !self.ensure_pipeline_detector(cx) && self.pipeline.stages.is_none() {
+            self.request_pipeline_stages(cx);
         }
     }
 
     pub fn load_pipeline_samples(&mut self, cx: &mut Context<Self>) {
         self.clear_pipeline_stages(cx);
+        self.reset_pipeline_detections();
         self.pipeline.stage_error = None;
         self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
         let generation = self.pipeline.generation;
@@ -1295,9 +1355,85 @@ impl VisualApp {
         cx.notify();
     }
 
-    /// Пересчитывает панели этапов в фоне; старые ответы отбрасываются.
-    pub fn request_pipeline_stages(&mut self, cx: &mut Context<Self>) {
-        let (sample, params) = {
+    /// Выбирает детектор по настройкам или первый обученный и запускает
+    /// инференс, если для текущего кадра детекций ещё нет.
+    ///
+    /// Возвращает `true`, если запущен или уже идёт процесс инференса.
+    fn ensure_pipeline_detector(&mut self, cx: &mut Context<Self>) -> bool {
+        if !matches!(self.pipeline.load, PipelineLoad::Ready(_)) {
+            return false;
+        }
+        let available: Vec<String> = self
+            .pipeline_detector_models()
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        if available.is_empty() {
+            if self.pipeline.detector_model.is_some() {
+                self.pipeline.detector_model = None;
+                self.reset_pipeline_detections();
+            }
+            cx.notify();
+            return false;
+        }
+        let current = self
+            .pipeline
+            .detector_model
+            .clone()
+            .filter(|id| available.contains(id));
+        let chosen = current
+            .or_else(|| {
+                self.settings
+                    .pipeline_model
+                    .clone()
+                    .filter(|id| available.contains(id))
+            })
+            .or_else(|| available.first().cloned());
+        if self.pipeline.detector_model != chosen {
+            self.pipeline.detector_model = chosen;
+            // Детекции старой модели больше не относятся к выбранной.
+            if self.pipeline.detections.is_some() || self.pipeline.detection_loading {
+                self.reset_pipeline_detections();
+            }
+        }
+        if self.pipeline.detection_loading {
+            return true;
+        }
+        if self.pipeline.detections.is_none() {
+            self.request_pipeline_detection(cx);
+            return true;
+        }
+        false
+    }
+
+    /// Останавливает текущий инференс и запрещает применять его ответы.
+    fn stop_pipeline_detection(&mut self) {
+        if let Some(child) = self.pipeline.detection_child.take()
+            && let Ok(mut child) = child.lock()
+        {
+            let _ = child.kill();
+        }
+        self.pipeline.detection_generation = self.pipeline.detection_generation.wrapping_add(1);
+    }
+
+    /// Сбрасывает детекции и процесс при смене кадра или модели.
+    fn reset_pipeline_detections(&mut self) {
+        self.stop_pipeline_detection();
+        self.pipeline.detections = None;
+        self.pipeline.detection_loading = false;
+        self.pipeline.detection_error = None;
+        self.pipeline.detection_stage.clear();
+        self.pipeline.detection_detail.clear();
+        self.pipeline.detection_fraction = 0.0;
+    }
+
+    /// Запускает детектор для текущего кадра. Готовый ответ кэшируется по
+    /// (модель, кадр), поэтому возврат к уже проверенному кадру мгновенный.
+    pub fn request_pipeline_detection(&mut self, cx: &mut Context<Self>) {
+        let Some(model_id) = self.pipeline.detector_model.clone() else {
+            return;
+        };
+        let image = {
             let PipelineLoad::Ready(samples) = &self.pipeline.load else {
                 return;
             };
@@ -1309,7 +1445,180 @@ impl VisualApp {
             let Some(sample) = samples.sample(index) else {
                 return;
             };
-            (sample, self.pipeline.params.sanitized())
+            sample.item.image.to_string_lossy().into_owned()
+        };
+        self.stop_pipeline_detection();
+        let generation = self.pipeline.detection_generation;
+        self.pipeline.detection_loading = true;
+        self.pipeline.detection_error = None;
+        self.pipeline.detection_stage = "Детектор".into();
+        self.pipeline.detection_detail = "запуск модели…".into();
+        self.pipeline.detection_fraction = 0.0;
+
+        let key = (model_id.clone(), image.clone());
+        if let Some(cached) = self.pipeline.detection_cache.get(&key).cloned() {
+            self.pipeline.detections = Some(cached);
+            self.pipeline.detection_loading = false;
+            self.pipeline.detection_stage = "Готово".into();
+            self.pipeline.detection_detail = "детекции из кэша".into();
+            self.request_pipeline_stages(cx);
+            return;
+        }
+
+        let device = self
+            .settings
+            .predict_device_for(Some(&model_id))
+            .to_string();
+        // Устройства перечисляются отдельным запросом и могут ещё не прийти;
+        // CPU — безопасный запасной вариант вместо пустого идентификатора.
+        let device = if device.is_empty() {
+            "cpu".to_string()
+        } else {
+            device
+        };
+        let request = bridge::prediction_request(&model_id, &image, &device);
+        let python = self.python.clone();
+        let sender = self.sender.clone();
+        match bridge::spawn_prediction(&python, &request, generation, sender) {
+            Ok(child) => self.pipeline.detection_child = Some(child),
+            Err(message) => {
+                self.pipeline.detection_loading = false;
+                self.pipeline.detection_error = Some(message);
+            }
+        }
+        // Кадр и HSV-панели не ждут модель: рамки появятся, когда придёт ответ.
+        self.request_pipeline_stages(cx);
+    }
+
+    /// Принудительно пересчитывает детекции текущего кадра.
+    pub fn rerun_pipeline_detection(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.detection_cache.clear();
+        self.reset_pipeline_detections();
+        if !self.ensure_pipeline_detector(cx) {
+            self.request_pipeline_stages(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_pipeline_detection(
+        &mut self,
+        generation: u64,
+        event: BridgeEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if generation != self.pipeline.detection_generation {
+            return false;
+        }
+        match event {
+            BridgeEvent::Ready => {}
+            BridgeEvent::Progress {
+                fraction,
+                stage,
+                detail,
+                ..
+            } => {
+                self.pipeline.detection_loading = true;
+                self.pipeline.detection_fraction = fraction;
+                self.pipeline.detection_stage = stage;
+                self.pipeline.detection_detail = detail;
+                cx.notify();
+            }
+            BridgeEvent::Result(value) => self.apply_pipeline_detections(value, cx),
+            BridgeEvent::Error(message) => {
+                self.pipeline.detection_loading = false;
+                self.pipeline.detection_error = Some(message);
+                self.pipeline.detection_stage = "Ошибка".into();
+                self.pipeline.detection_detail.clear();
+                cx.notify();
+            }
+            BridgeEvent::Stderr(_) => {}
+            BridgeEvent::Exited(code) => {
+                if self.pipeline.detection_loading {
+                    self.pipeline.detection_loading = false;
+                    if self.pipeline.detection_error.is_none() {
+                        self.pipeline.detection_error = Some(match code {
+                            Some(0) => "Детектор завершился без результата".into(),
+                            Some(code) => format!("Детектор завершился с кодом {code}"),
+                            None => "Детектор завершился без кода возврата".into(),
+                        });
+                    }
+                    cx.notify();
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_pipeline_detections(&mut self, value: Value, cx: &mut Context<Self>) {
+        let summary: PredictionSummary = match serde_json::from_value(value) {
+            Ok(summary) => summary,
+            Err(error) => {
+                self.pipeline.detection_loading = false;
+                self.pipeline.detection_error =
+                    Some(format!("Не удалось разобрать детекции: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let output = DetectorOutput {
+            model_id: summary.model_id.clone(),
+            width: summary.image_width,
+            height: summary.image_height,
+            boxes: summary
+                .detections
+                .iter()
+                .map(|item| DetectorBox {
+                    class_id: item.class_id,
+                    label: item.label.clone(),
+                    score: item.score as f32,
+                    xyxy: [
+                        item.xyxy[0] as f32,
+                        item.xyxy[1] as f32,
+                        item.xyxy[2] as f32,
+                        item.xyxy[3] as f32,
+                    ],
+                })
+                .collect(),
+            device: summary.device.clone(),
+            weights_kind: summary.weights_kind.clone(),
+            elapsed_s: summary.elapsed_s as f32,
+        };
+        if !output.model_id.is_empty() && !summary.image.is_empty() {
+            self.pipeline
+                .detection_cache
+                .insert((output.model_id.clone(), summary.image.clone()), output.clone());
+        }
+        self.pipeline.detections = Some(output);
+        self.pipeline.detection_loading = false;
+        self.pipeline.detection_error = None;
+        self.pipeline.detection_stage = "Готово".into();
+        self.pipeline.detection_detail = format!(
+            "{} детекций · {:.1} с",
+            summary.count, summary.elapsed_s
+        );
+        self.request_pipeline_stages(cx);
+    }
+
+    /// Пересчитывает панели этапов в фоне; старые ответы отбрасываются.
+    pub fn request_pipeline_stages(&mut self, cx: &mut Context<Self>) {
+        let (sample, params, detections, mask_only) = {
+            let PipelineLoad::Ready(samples) = &self.pipeline.load else {
+                return;
+            };
+            if samples.count() == 0 {
+                return;
+            }
+            let index = self.pipeline.index.min(samples.count() - 1);
+            self.pipeline.index = index;
+            let Some(sample) = samples.sample(index) else {
+                return;
+            };
+            (
+                sample,
+                self.pipeline.params.sanitized(),
+                self.pipeline.detections.clone(),
+                self.pipeline.hsv_mask_only,
+            )
         };
         self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
         let generation = self.pipeline.generation;
@@ -1317,7 +1626,7 @@ impl VisualApp {
         self.pipeline.stage_error = None;
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let result = pipeline::render(&sample, params);
+            let result = pipeline::render(&sample, params, detections.as_ref(), mask_only);
             let _ = sender.send(AppEvent::PipelineStages { generation, result });
         });
         cx.notify();
@@ -1345,6 +1654,61 @@ impl VisualApp {
             return;
         }
         self.pipeline.index = next;
+        self.reset_pipeline_detections();
+        if !self.ensure_pipeline_detector(cx) {
+            self.request_pipeline_stages(cx);
+        }
+    }
+
+    pub fn toggle_pipeline_model_menu(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.detector_menu_open = !self.pipeline.detector_menu_open;
+        cx.notify();
+    }
+
+    pub fn select_pipeline_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        if !self
+            .pipeline_detector_models()
+            .iter()
+            .any(|model| model.id == model_id)
+        {
+            return;
+        }
+        self.pipeline.detector_menu_open = false;
+        if self.pipeline.detector_model.as_deref() == Some(model_id) {
+            cx.notify();
+            return;
+        }
+        self.pipeline.detector_model = Some(model_id.to_string());
+        self.settings.pipeline_model = Some(model_id.to_string());
+        self.save_settings();
+        self.reset_pipeline_detections();
+        if !self.ensure_pipeline_detector(cx) {
+            self.request_pipeline_stages(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_pipeline_confidence(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.pipeline.params.conf = fraction.clamp(0.01, 0.99);
+        cx.notify();
+    }
+
+    pub fn set_pipeline_padding(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.pipeline.params.padding = (fraction.clamp(0.0, 1.0) * 64.0).round() as u32;
+        cx.notify();
+    }
+
+    pub fn set_pipeline_min_area(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.pipeline.params.min_area =
+            (fraction.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        cx.notify();
+    }
+
+    pub fn set_pipeline_hsv_view(&mut self, mask_only: bool, cx: &mut Context<Self>) {
+        if self.pipeline.hsv_mask_only == mask_only {
+            return;
+        }
+        self.pipeline.hsv_mask_only = mask_only;
         self.request_pipeline_stages(cx);
     }
 
@@ -1379,29 +1743,6 @@ impl VisualApp {
         self.settings.pipeline = self.pipeline.params;
         self.save_settings();
         self.request_pipeline_stages(cx);
-    }
-
-    pub fn apply_pipeline_preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
-        self.pipeline.params = preset.params();
-        self.commit_pipeline(cx);
-    }
-
-    pub fn bump_pipeline_padding(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let next = (self.pipeline.params.padding as i32 + delta).clamp(0, 64) as u32;
-        if next == self.pipeline.params.padding {
-            return;
-        }
-        self.pipeline.params.padding = next;
-        self.commit_pipeline(cx);
-    }
-
-    pub fn bump_pipeline_min_area(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let next = (self.pipeline.params.min_area as i32 + delta).clamp(0, 2000) as u32;
-        if next == self.pipeline.params.min_area {
-            return;
-        }
-        self.pipeline.params.min_area = next;
-        self.commit_pipeline(cx);
     }
 
     pub fn toggle_pipeline_contours(&mut self, cx: &mut Context<Self>) {

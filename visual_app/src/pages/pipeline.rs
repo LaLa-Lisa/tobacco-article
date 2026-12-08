@@ -1,74 +1,356 @@
-//! Страница «Пайплайн»: этапы конвейера маски сорняков и разбор реального кадра.
+//! Страница «Пайплайн»: детектор табака и четыре маски одного кадра.
 //!
-//! Схема и параметры этапов читаются из описания конвейера, а панели внизу
-//! считаются локально: рамки табака из разметки, защитная область, HSV-порог и
-//! итоговая маска сорняков. Сравнение с `semantic_masks` показывает метрики
-//! `weed_masks.py` на выбранном кадре.
+//! Сверху выбирается модель детектора, ниже пять этапов идут в один ряд:
+//! исходный кадр, рамки модели, защитная область, HSV-маска и итоговая маска
+//! сорняков. У каждого этапа свои настройки; они пересчитывают только этот
+//! кадр и не перезапускают модель, кроме смены самой модели.
+
+use std::sync::Arc;
 
 use gpui::{
-    Context, Div, ObjectFit, ParentElement, SharedString, Stateful, Styled, div, img, prelude::*,
-    px,
+    Context, Div, ObjectFit, ParentElement, Rgba, SharedString, Stateful, Styled, Window, div, img,
+    prelude::*, px,
 };
 
 use crate::app::{HsvChannel, PipelineLoad, VisualApp};
 use crate::pages::scroll_area;
-use crate::pipeline::{self, Preset};
+use crate::pipeline::PipelineSamples;
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
 pub fn pipeline_page(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let mut page = div().flex().flex_col().gap_3().flex_1().min_h_0();
+    page = page.child(toolbar(app, cx));
+    match &app.pipeline.load {
+        PipelineLoad::Empty | PipelineLoad::Loading => {
+            page = page.child(centered_card("Загружаю выборку датасета…"));
+        }
+        PipelineLoad::Failed(message) => {
+            page = page.child(failed_card(message.clone(), cx));
+        }
+        PipelineLoad::Ready(samples) => {
+            let mut scroll = scroll_area("pipeline-scroll");
+            if let Some(message) = app.pipeline.stage_error.clone() {
+                scroll = scroll.child(error_banner(message));
+            }
+            scroll = scroll.child(stages_row(app, samples, cx));
+            page = page.child(scroll);
+        }
+    }
+    page
+}
+
+/// Верхняя строка: модель детектора, её метрика и повторный запуск.
+fn toolbar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let has_model = app.pipeline.detector_model.is_some();
+    let ready = matches!(app.pipeline.load, PipelineLoad::Ready(_));
     div()
         .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
+        .items_end()
         .gap_3()
-        .child(flow_card())
-        .child(parameters_card(app))
-        .child(contents(app, cx))
-}
-
-fn contents(app: &VisualApp, cx: &mut Context<VisualApp>) -> impl gpui::IntoElement {
-    let mut list = scroll_area("pipeline-scroll");
-    list = list.child(section_header(
-        "Этапы",
-        "Что происходит с кадром и какая ошибка ограничивает каждый шаг.",
-    ));
-    list = list.child(stages_grid());
-    list = list.child(section_header(
-        "Варианты абляции",
-        "Четыре варианта из mask_config.json: от диагностического контроля до итоговой маски.",
-    ));
-    list = list.child(variants_grid());
-    list = list.child(section_header(
-        "Разбор кадра",
-        "Панели считаются по выбранному кадру: рамки, защита, HSV и маска сорняков.",
-    ));
-    list.child(live_card(app, cx))
-}
-
-fn flow_card() -> Div {
-    let mut row = div().flex().items_center().gap_2().flex_wrap();
-    for (index, stage) in pipeline::STAGES.iter().enumerate() {
-        if index > 0 {
-            row = row.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::accent())
-                    .child("→"),
-            );
-        }
-        row = row.child(
+        .flex_wrap()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border())
+        .child(model_select(app, cx))
+        .child(model_summary(app))
+        .child(div().flex_1())
+        .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(34.))
-                .px_3()
-                .rounded(px(8.))
-                .bg(theme::panel())
-                .border_1()
-                .border_color(theme::border())
+                .child(
+                    widgets::button("Пересчитать", ButtonKind::Ghost, has_model && ready)
+                        .id("pipeline-rerun")
+                        .when(has_model && ready, |button| {
+                            button.on_click(
+                                cx.listener(|this, _, _, cx| this.rerun_pipeline_detection(cx)),
+                            )
+                        }),
+                )
+                .when(app.pipeline.stage_loading, |row| {
+                    row.child(widgets::faint("считаю маски…"))
+                }),
+        )
+}
+
+fn model_select(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let models = app.pipeline_detector_models();
+    let current = app.pipeline.detector_model.as_deref();
+    let current_model = current.and_then(|id| models.iter().find(|model| model.id == id));
+    let open = app.pipeline.detector_menu_open;
+    let label = match current_model {
+        Some(model) => model.id.clone(),
+        None if models.is_empty() => "Нет обученных детекторов".to_string(),
+        None => "Выберите модель".to_string(),
+    };
+
+    let mut trigger = div()
+        .id("pipeline-model-select")
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .h(px(34.))
+        .px_3()
+        .rounded(px(8.))
+        .bg(theme::panel_soft())
+        .border_1()
+        .border_color(if open {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .text_sm()
+        .text_color(if current_model.is_some() {
+            theme::text()
+        } else {
+            theme::muted()
+        })
+        .child(label)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::faint())
+                .child(if open { "▴" } else { "▾" }),
+        );
+    if !models.is_empty() {
+        trigger = trigger
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::panel_hi()))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_pipeline_model_menu(cx)));
+    }
+
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w(px(285.))
+        .child(widgets::faint("Модель детектора табака"))
+        .child(trigger);
+
+    if open {
+        let mut menu = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .rounded(px(8.))
+            .bg(theme::panel_soft())
+            .border_1()
+            .border_color(theme::border());
+        if models.is_empty() {
+            menu = menu.child(widgets::faint(
+                "Обучите модель на вкладке «Обучение» — она появится здесь.",
+            ));
+        }
+        for model in models {
+            let active = current == Some(model.id.as_str());
+            let id = model.id.clone();
+            let metric = model
+                .metric
+                .as_ref()
+                .map(|metric| metric.label())
+                .unwrap_or_else(|| model.weights_label().to_string());
+            let option = div()
+                .id(SharedString::from(format!("pipeline-model-{id}")))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .h(px(30.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(if active {
+                    theme::accent_soft()
+                } else {
+                    theme::panel()
+                })
+                .hover(|style| style.bg(theme::panel_hi()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_pipeline_model(&id, cx)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(widgets::checkbox(active))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    theme::text()
+                                } else {
+                                    theme::muted()
+                                })
+                                .child(model.id.clone()),
+                        ),
+                )
+                .child(widgets::faint(metric).truncate());
+            menu = menu.child(option);
+        }
+        block = block.child(menu);
+    }
+    block
+}
+
+fn model_summary(app: &VisualApp) -> Div {
+    let mut row = div().flex().items_center().gap_2().flex_wrap();
+    let Some(id) = app.pipeline.detector_model.as_deref() else {
+        return row.child(widgets::faint(
+            "Выберите модель: это включит детекцию табака для текущего кадра.",
+        ));
+    };
+    let Some(model) = app.models.iter().find(|model| model.id == id) else {
+        return row.child(widgets::faint("Модель ещё не найдена в реестре."));
+    };
+    row = row.child(widgets::chip(
+        model.weights_label(),
+        theme::ok(),
+        theme::panel_soft(),
+    ));
+    if let Some(metric) = &model.metric {
+        row = row.child(widgets::chip(metric.label(), theme::accent(), theme::accent_soft()));
+    }
+    let device = app.settings.predict_device_for(Some(id));
+    if !device.is_empty() {
+        row = row.child(widgets::faint(format!("устройство {device}")));
+    }
+    if app.pipeline.detection_loading {
+        row = row
+            .child(widgets::dot(theme::warn()))
+            .child(widgets::faint(format!(
+                "{} · {}",
+                app.pipeline.detection_stage, app.pipeline.detection_detail
+            )));
+    }
+    row
+}
+
+fn stages_row(app: &VisualApp, samples: &PipelineSamples, cx: &mut Context<VisualApp>) -> Div {
+    let count = samples.count();
+    let index = app.pipeline.index.min(count.saturating_sub(1));
+    let name = samples
+        .images
+        .get(index)
+        .map(|item| item.name())
+        .unwrap_or_else(|| "кадр".into());
+    let stages = app.pipeline.stages.as_ref();
+    let size = stages.map(|set| format!("{}×{}", set.width, set.height));
+    let detections_ready = app.pipeline.detections.is_some();
+    let detection_placeholder = if app.pipeline.detection_error.is_some() {
+        "Детектор не дал рамок"
+    } else {
+        "Считаю детектор…"
+    };
+
+    div()
+        .flex()
+        .gap_2()
+        .w_full()
+        .child(stage_card(
+            1,
+            "Кадр",
+            "исходное изображение",
+            stages.map(|set| set.frame.image.clone()),
+            "Загружаю кадр…",
+            theme::muted(),
+            frame_controls(samples, index, &name, size, cx),
+        ))
+        .child(stage_card(
+            2,
+            "Детектор табака",
+            "рамки выбранной модели",
+            if detections_ready {
+                stages.map(|set| set.detection.image.clone())
+            } else {
+                None
+            },
+            detection_placeholder,
+            theme::warn(),
+            detector_controls(app, cx),
+        ))
+        .child(stage_card(
+            3,
+            "Защитная область",
+            "рамки с отступом",
+            if detections_ready {
+                stages.map(|set| set.protection.image.clone())
+            } else {
+                None
+            },
+            "Жду детекции…",
+            theme::bad(),
+            protection_controls(app, cx),
+        ))
+        .child(stage_card(
+            4,
+            "HSV-растительность",
+            "цветовой порог",
+            stages.map(|set| set.vegetation.image.clone()),
+            "Считаю HSV…",
+            theme::ok(),
+            hsv_controls(app, cx),
+        ))
+        .child(stage_card(
+            5,
+            "Маска сорняков",
+            "HSV минус защита",
+            if detections_ready {
+                stages.map(|set| set.weeds.image.clone())
+            } else {
+                None
+            },
+            "Жду детекции…",
+            theme::blue(),
+            weeds_controls(app, cx),
+        ))
+}
+
+fn stage_card(
+    number: usize,
+    title: &'static str,
+    subtitle: &'static str,
+    image: Option<Arc<gpui::RenderImage>>,
+    placeholder: impl Into<SharedString>,
+    color: impl Into<Rgba>,
+    controls: Div,
+) -> Div {
+    let color: Rgba = color.into();
+    let mut area = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w_full()
+        .h(px(150.))
+        .rounded(px(6.))
+        .bg(theme::bg())
+        .overflow_hidden();
+    area = match image {
+        Some(image) => area.child(img(image).object_fit(ObjectFit::Contain).w_full().h_full()),
+        None => area.child(widgets::faint(placeholder)),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .flex_1()
+        .min_w(px(0.))
+        .p_2()
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(
                     div()
                         .flex()
@@ -77,696 +359,296 @@ fn flow_card() -> Div {
                         .w(px(20.))
                         .h(px(20.))
                         .rounded(px(5.))
-                        .bg(theme::accent_soft())
-                        .text_xs()
-                        .text_color(theme::accent())
-                        .child(format!("{}", index + 1)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text())
-                        .child(stage.title),
-                ),
-        );
-    }
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(px(10.))
-        .bg(theme::panel_soft())
-        .border_1()
-        .border_color(theme::border())
-        .child(row)
-        .child(widgets::faint(
-            "Пайплайн заканчивается маской сорняков: координаты воздействия и робот в него не входят.",
-        ))
-}
-
-fn parameters_card(app: &VisualApp) -> Div {
-    let params = app.pipeline.params.sanitized();
-    let mut row = div().flex().items_start().gap_4().flex_wrap();
-    row = row.child(parameter_block(
-        "Детектор табака",
-        &[
-            "confidence τ = 0.25".to_string(),
-            "imgsz = 1024 px".to_string(),
-            "класс: tobacco (0)".to_string(),
-        ],
-    ));
-    row = row.child(parameter_block(
-        "Защитная область",
-        &[
-            format!("отступ p = {} px", params.padding),
-            "объединение рамок".to_string(),
-            "класс-независимая маска".to_string(),
-        ],
-    ));
-    row = row.child(parameter_block(
-        "HSV-растительность",
-        &[
-            format!("H ∈ [{}, {}]", params.h_min, params.h_max),
-            format!("S ≥ {}", params.s_min),
-            format!("V ≥ {}", params.v_min),
-        ],
-    ));
-    row = row.child(parameter_block(
-        "Маска сорняков",
-        &[
-            format!("A_min = {} px", params.min_area),
-            if params.filter_contours {
-                "фильтр контуров включён".to_string()
-            } else {
-                "фильтр контуров выключен".to_string()
-            },
-            "источник: mask_config.json".to_string(),
-        ],
-    ));
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(px(10.))
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
-        .child(widgets::faint(
-            "Параметры совпадают с experiments/results/masks/mask_config.json; текущий кадр \
-             пересчитывается при изменении порогов.",
-        ))
-        .child(row)
-}
-
-fn parameter_block(title: &'static str, values: &[String]) -> Div {
-    let mut block = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .min_w(px(210.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(title),
-        );
-    for value in values {
-        block = block.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(widgets::dot(theme::accent()))
-                .child(widgets::faint(value.clone())),
-        );
-    }
-    block
-}
-
-fn stages_grid() -> Div {
-    let mut grid = div().grid().grid_cols(2).gap_3();
-    for stage in pipeline::STAGES.iter() {
-        grid = grid.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(10.))
-                .bg(theme::panel())
-                .border_1()
-                .border_color(theme::border())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::text())
-                                .child(stage.title),
-                        )
-                        .child(widgets::faint(stage.short)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(stage.detail),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .p_2()
-                        .rounded(px(6.))
                         .bg(theme::panel_soft())
+                        .text_xs()
+                        .text_color(color)
+                        .child(format!("{number}")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.))
                         .child(
                             div()
                                 .text_xs()
-                                .font_family(if cfg!(windows) { "Consolas" } else { "Menlo" })
-                                .text_color(theme::accent())
-                                .child(stage.formula),
-                        ),
-                ),
-        );
-    }
-    grid
-}
-
-fn variants_grid() -> Div {
-    let mut grid = div().grid().grid_cols(2).gap_3();
-    for variant in pipeline::VARIANTS.iter() {
-        let final_variant = variant.id == "final_contour_filtering";
-        grid = grid.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(10.))
-                .bg(if final_variant {
-                    theme::accent_soft()
-                } else {
-                    theme::panel()
-                })
-                .border_1()
-                .border_color(if final_variant {
-                    theme::accent()
-                } else {
-                    theme::border()
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(theme::text())
-                                .child(variant.title),
+                                .child(title),
                         )
-                        .child(widgets::faint(variant.id)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme::muted())
-                        .child(variant.detail),
-                )
-                .when(final_variant, |card| {
-                    card.child(widgets::chip(
-                        "итоговая маска",
-                        theme::accent(),
-                        theme::panel(),
-                    ))
-                }),
-        );
-    }
-    grid
+                        .child(widgets::faint(subtitle).truncate()),
+                ),
+        )
+        .child(area)
+        .child(controls)
 }
 
-fn live_card(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
-    let card = div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_3()
-        .rounded(px(10.))
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border());
-
-    match &app.pipeline.load {
-        PipelineLoad::Empty | PipelineLoad::Loading => card.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(160.))
-                .child(widgets::muted("Загружаю выборку датасета…")),
-        ),
-        PipelineLoad::Failed(message) => card
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(6.))
-                    .bg(theme::bad_soft())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::bad())
-                            .child(message.clone()),
-                    ),
-            )
-            .child(
-                widgets::button("Повторить", ButtonKind::Ghost, true)
-                    .id("retry-pipeline")
-                    .on_click(cx.listener(|this, _, _, cx| this.load_pipeline_samples(cx))),
-            ),
-        PipelineLoad::Ready(samples) => {
-            let index = app.pipeline.index.min(samples.count().saturating_sub(1));
-            let name = samples
-                .images
-                .get(index)
-                .map(|item| item.name())
-                .unwrap_or_else(|| "кадр".into());
-            let mut body = div().flex().flex_col().gap_3();
-            body = body.child(sample_toolbar(app, samples, index, &name, cx));
-            body = body.child(panels(app));
-            body = body.child(stats_row(app));
-            body = body.child(controls(app, cx));
-            body = body.child(widgets::faint(
-                "Рамки табака берутся из YOLO-разметки (класс 0), а не из детектора: панели \
-                 показывают вклад HSV и защиты, но не качество модели. Метрики считаются на \
-                 предпросмотре и сравниваются с semantic_masks (1 — табак, 2 — сорняк).",
-            ));
-            card.child(body)
-        }
-    }
-}
-
-fn sample_toolbar(
-    app: &VisualApp,
-    samples: &pipeline::PipelineSamples,
+fn frame_controls(
+    samples: &PipelineSamples,
     index: usize,
     name: &str,
+    size: Option<String>,
     cx: &mut Context<VisualApp>,
 ) -> Div {
     let count = samples.count();
+    let enabled = count > 1;
+    let name = name.to_string();
+    let dataset = samples.dataset.clone();
+    let split = samples.split.clone();
     div()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .flex_wrap()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(widgets::dot(theme::ok()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text())
-                                .child(name.to_string()),
-                        )
-                        .child(widgets::chip(
-                            format!("выборка {}", samples.split),
-                            theme::blue(),
-                            theme::blue_soft(),
-                        )),
-                )
-                .child(widgets::faint(format!(
-                    "{} · кадр {} из {}",
-                    samples.dataset,
-                    index + 1,
-                    count
-                ))),
-        )
+        .flex_col()
+        .gap_2()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .justify_between()
+                .gap_1()
                 .child(
-                    widgets::button("‹", ButtonKind::Ghost, count > 1)
+                    widgets::button("‹", ButtonKind::Ghost, enabled)
                         .id("pipeline-prev")
-                        .when(count > 1, |button| {
+                        .when(enabled, |button| {
                             button.on_click(
                                 cx.listener(|this, _, _, cx| this.step_pipeline_sample(-1, cx)),
                             )
                         }),
                 )
                 .child(
-                    widgets::button("›", ButtonKind::Ghost, count > 1)
+                    div()
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(format!("{} / {}", index + 1, count)),
+                )
+                .child(
+                    widgets::button("›", ButtonKind::Ghost, enabled)
                         .id("pipeline-next")
-                        .when(count > 1, |button| {
+                        .when(enabled, |button| {
                             button.on_click(
                                 cx.listener(|this, _, _, cx| this.step_pipeline_sample(1, cx)),
                             )
                         }),
-                )
-                .when(app.pipeline.stage_loading, |row| {
-                    row.child(widgets::faint("считаю этапы…"))
-                })
-                .child(
-                    widgets::button("Обновить датасет", ButtonKind::Ghost, true)
-                        .id("pipeline-reload")
-                        .on_click(cx.listener(|this, _, _, cx| this.load_pipeline_samples(cx))),
                 ),
         )
+        .child(widgets::faint(name).truncate())
+        .child(widgets::faint(format!("{dataset} · {split}")).truncate())
+        .when_some(size, |block, size| {
+            block.child(widgets::faint(format!("предпросмотр {size}")))
+        })
 }
 
-fn panels(app: &VisualApp) -> Div {
-    let error = app.pipeline.stage_error.clone();
-    let stages = app.pipeline.stages.as_ref();
-    let mut grid = div().grid().grid_cols(2).gap_3();
+fn detector_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let params = app.pipeline.params.sanitized();
+    let mut block = div().flex().flex_col().gap_2().child(param_slider(
+        "pipeline-conf",
+        "Порог τ",
+        format!("{:.2}", params.conf),
+        params.conf,
+        theme::warn(),
+        |this, fraction, cx| this.set_pipeline_confidence(fraction, cx),
+        cx,
+    ));
 
-    if let Some(message) = error {
-        return div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded(px(6.))
-            .bg(theme::bad_soft())
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::bad())
-                    .child(format!("Не удалось собрать этапы: {message}")),
-            );
-    }
-
-    let panels: [(
-        &'static str,
-        &'static str,
-        [u8; 3],
-        Option<std::sync::Arc<gpui::RenderImage>>,
-    ); 4] = [
-        (
-            "Кадр и рамки табака",
-            "жёлтые рамки — разметка",
-            [255, 214, 48],
-            stages.map(|set| set.frame.image.clone()),
-        ),
-        (
-            "Защитная область",
-            "красное — запрещено считать сорняком",
-            [248, 113, 113],
-            stages.map(|set| set.protection.image.clone()),
-        ),
-        (
-            "HSV-растительность",
-            "зелёное — проходит цветовой порог",
-            [74, 222, 128],
-            stages.map(|set| set.vegetation.image.clone()),
-        ),
-        (
-            "Маска сорняков",
-            "синее — итоговая маска",
-            [56, 189, 248],
-            stages.map(|set| set.weeds.image.clone()),
-        ),
-    ];
-
-    for (title, legend, color, image) in panels {
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded(px(8.))
-            .bg(theme::panel_soft())
-            .border_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(widgets::dot(gpui::rgb(
-                                ((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32,
-                            )))
-                            .child(widgets::faint(legend)),
-                    ),
-            );
-        let area = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(230.))
-            .rounded(px(6.))
-            .bg(theme::bg())
-            .overflow_hidden();
-        panel = match image {
-            Some(image) => panel.child(
-                area.child(
-                    img(image)
-                        .object_fit(ObjectFit::Contain)
-                        .w_full()
-                        .h_full(),
-                ),
+    if let Some(detections) = app.pipeline.detections.as_ref() {
+        let mut details = vec![
+            format!(
+                "{} рамок из {}",
+                detections.count_at(params.conf),
+                detections.boxes.len()
             ),
-            None => panel.child(area.child(widgets::faint("Считаю этапы…"))),
-        };
-        grid = grid.child(panel);
+            format!("{:.0} мс", detections.elapsed_s * 1000.0),
+        ];
+        if !detections.device.is_empty() {
+            details.push(detections.device.clone());
+        }
+        if !detections.weights_kind.is_empty() {
+            details.push(detections.weights_kind.clone());
+        }
+        if let Some(stages) = app.pipeline.stages.as_ref() {
+            details.push(format!("в защите {}", stages.stats.boxes));
+        }
+        block = block.child(widgets::faint(details.join(" · ")).truncate());
+    } else if app.pipeline.detection_loading {
+        block = block.child(widgets::faint("загружаю веса и считаю кадр…"));
+    } else if app.pipeline.detector_model.is_none() {
+        block = block.child(widgets::faint("модель не выбрана"));
+    } else {
+        block = block.child(widgets::faint("детекции ещё не получены"));
     }
-    grid
+
+    if app.pipeline.detection_loading {
+        block = block
+            .child(widgets::progress_bar(
+                app.pipeline.detection_fraction,
+                true,
+                theme::warn(),
+                "pipeline-detector-progress",
+            ))
+            .child(widgets::faint(format!(
+                "{} · {}",
+                app.pipeline.detection_stage, app.pipeline.detection_detail
+            )));
+    } else if let Some(message) = app.pipeline.detection_error.clone() {
+        block = block.child(
+            div()
+                .p_1()
+                .rounded(px(5.))
+                .bg(theme::bad_soft())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::bad())
+                        .child(message)
+                        .truncate(),
+                ),
+        );
+    }
+    block
 }
 
-fn stats_row(app: &VisualApp) -> Div {
-    let Some(stages) = app.pipeline.stages.as_ref() else {
-        return div().child(widgets::faint("Метрики появятся после первого расчёта."));
-    };
-    let stats = &stages.stats;
-    let mut row = div().flex().items_center().gap_2().flex_wrap();
-    row = row.child(stat_chip("боксов", format!("{}", stats.boxes), theme::text()));
-    row = row.child(stat_chip(
-        "предпросмотр",
-        format!("{}×{}", stages.width, stages.height),
-        theme::faint(),
-    ));
-    row = row.child(stat_chip(
-        "растительность",
-        percent(stats.vegetation),
-        theme::ok(),
-    ));
-    row = row.child(stat_chip("сорняки", percent(stats.weeds), theme::blue()));
-    if let Some(value) = stats.gt_weed {
-        row = row.child(stat_chip("эталон: сорняки", percent(value), theme::muted()));
-    }
-    if let Some(value) = stats.gt_crop {
-        row = row.child(stat_chip("эталон: табак", percent(value), theme::muted()));
-    }
-    if let Some(value) = stats.weed_iou {
-        row = row.child(stat_chip("Weed IoU", decimal(value), theme::accent()));
-    }
-    if let Some(value) = stats.weed_precision {
-        row = row.child(stat_chip("precision", decimal(value), theme::blue()));
-    }
-    if let Some(value) = stats.weed_recall {
-        row = row.child(stat_chip("recall", decimal(value), theme::ok()));
-    }
-    if let Some(value) = stats.crop_to_weed {
-        row = row.child(stat_chip("crop→weed", percent(value), theme::bad()));
-    }
-    if let Some(value) = stats.weed_in_protection {
-        row = row.child(stat_chip("потеряно в защите", percent(value), theme::warn()));
-    }
-    if let Some(value) = stats.crop_outside_protection {
-        row = row.child(stat_chip("табак вне защиты", percent(value), theme::warn()));
-    }
-    if stages.params.filter_contours {
-        row = row.child(stat_chip(
-            "контуры",
-            format!("{} / −{}", stats.kept_components, stats.removed_components),
-            theme::faint(),
-        ));
-    }
-    row
-}
-
-fn stat_chip(label: &'static str, value: String, color: gpui::Rgba) -> Div {
+fn protection_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let params = app.pipeline.params.sanitized();
     div()
         .flex()
-        .items_center()
+        .flex_col()
         .gap_2()
-        .h(px(24.))
-        .px_2()
-        .rounded(px(6.))
-        .bg(theme::panel_soft())
-        .border_1()
-        .border_color(theme::border())
-        .child(widgets::dot(color))
-        .child(widgets::faint(label))
+        .child(param_slider(
+            "pipeline-padding",
+            "Отступ p",
+            format!("{} px", params.padding),
+            params.padding as f32 / 64.0,
+            theme::bad(),
+            |this, fraction, cx| this.set_pipeline_padding(fraction, cx),
+            cx,
+        ))
+        .child(widgets::faint("объединение рамок, расширенное на p"))
+}
+
+fn hsv_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let params = app.pipeline.params.sanitized();
+    let mask_only = app.pipeline.hsv_mask_only;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(param_slider(
+            "slider-h-min",
+            "H мин",
+            params.h_min.to_string(),
+            params.h_min as f32 / 179.0,
+            theme::ok(),
+            |this, fraction, cx| this.set_pipeline_hsv(HsvChannel::HMin, fraction, cx),
+            cx,
+        ))
+        .child(param_slider(
+            "slider-h-max",
+            "H макс",
+            params.h_max.to_string(),
+            params.h_max as f32 / 179.0,
+            theme::ok(),
+            |this, fraction, cx| this.set_pipeline_hsv(HsvChannel::HMax, fraction, cx),
+            cx,
+        ))
+        .child(param_slider(
+            "slider-s-min",
+            "S мин",
+            params.s_min.to_string(),
+            params.s_min as f32 / 255.0,
+            theme::ok(),
+            |this, fraction, cx| this.set_pipeline_hsv(HsvChannel::SMin, fraction, cx),
+            cx,
+        ))
+        .child(param_slider(
+            "slider-v-min",
+            "V мин",
+            params.v_min.to_string(),
+            params.v_min as f32 / 255.0,
+            theme::ok(),
+            |this, fraction, cx| this.set_pipeline_hsv(HsvChannel::VMin, fraction, cx),
+            cx,
+        ))
         .child(
             div()
-                .text_xs()
-                .text_color(theme::text())
-                .child(value),
+                .flex()
+                .items_center()
+                .gap_1()
+                .flex_wrap()
+                .child(widgets::faint("Вид"))
+                .child(toggle_chip(
+                    "Наложение",
+                    !mask_only,
+                    "pipeline-hsv-view",
+                    cx.listener(|this, _, _, cx| this.set_pipeline_hsv_view(false, cx)),
+                ))
+                .child(toggle_chip(
+                    "Маска",
+                    mask_only,
+                    "pipeline-hsv-mask",
+                    cx.listener(|this, _, _, cx| this.set_pipeline_hsv_view(true, cx)),
+                )),
         )
+        .when_some(app.pipeline.stages.as_ref(), |block, stages| {
+            block.child(widgets::faint(format!(
+                "растительность: {:.1} % кадра",
+                stages.stats.vegetation * 100.0
+            )))
+        })
 }
 
-fn percent(value: f32) -> String {
-    format!("{:.1} %", (value * 100.0).clamp(0.0, 100.0))
-}
-
-fn decimal(value: f32) -> String {
-    format!("{value:.3}")
-}
-
-fn controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+fn weeds_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     let params = app.pipeline.params.sanitized();
     let mut block = div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_3()
-        .rounded(px(8.))
-        .bg(theme::panel_soft())
-        .border_1()
-        .border_color(theme::border());
-
-    let mut presets = div()
-        .flex()
-        .items_center()
         .gap_2()
-        .flex_wrap()
-        .child(widgets::faint("Пресеты HSV"));
-    for preset in [Preset::Narrow, Preset::Default, Preset::Wide] {
-        let active = params.h_min == preset.params().h_min
-            && params.h_max == preset.params().h_max
-            && params.s_min == preset.params().s_min
-            && params.v_min == preset.params().v_min;
-        presets = presets.child(preset_chip(active, preset, cx));
+        .child(param_slider(
+            "pipeline-min-area",
+            "A_min",
+            format!("{} px", params.min_area),
+            params.min_area as f32 / 1000.0,
+            theme::blue(),
+            |this, fraction, cx| this.set_pipeline_min_area(fraction, cx),
+            cx,
+        ))
+        .child(toggle_chip(
+            "Фильтр контуров",
+            params.filter_contours,
+            "pipeline-contours",
+            cx.listener(|this, _, _, cx| this.toggle_pipeline_contours(cx)),
+        ));
+    if app.pipeline.detections.is_some() {
+        if let Some(stages) = app.pipeline.stages.as_ref() {
+            block = block.child(widgets::faint(format!(
+                "{:.1} % кадра · {} контуров, удалено {}",
+                stages.stats.weeds * 100.0,
+                stages.stats.kept_components,
+                stages.stats.removed_components
+            )));
+        }
+    } else {
+        block = block.child(widgets::faint("сначала нужны рамки детектора"));
     }
-    presets = presets
-        .child(widgets::faint("·"))
-        .child(widgets::faint("Отпустите ползунок, чтобы пересчитать кадр"));
-    block = block.child(presets);
-
-    block = block.child(
-        div()
-            .grid()
-            .grid_cols(2)
-            .gap_3()
-            .child(hsv_slider(
-                app,
-                "slider-h-min",
-                "H нижняя",
-                params.h_min,
-                179,
-                HsvChannel::HMin,
-                cx,
-            ))
-            .child(hsv_slider(
-                app,
-                "slider-h-max",
-                "H верхняя",
-                params.h_max,
-                179,
-                HsvChannel::HMax,
-                cx,
-            ))
-            .child(hsv_slider(
-                app,
-                "slider-s-min",
-                "S минимум",
-                params.s_min,
-                255,
-                HsvChannel::SMin,
-                cx,
-            ))
-            .child(hsv_slider(
-                app,
-                "slider-v-min",
-                "V минимум",
-                params.v_min,
-                255,
-                HsvChannel::VMin,
-                cx,
-            )),
-    );
-
-    let minus_padding = cx.listener(|this, _, _, cx| this.bump_pipeline_padding(-1, cx));
-    let plus_padding = cx.listener(|this, _, _, cx| this.bump_pipeline_padding(1, cx));
-    let minus_area = cx.listener(|this, _, _, cx| this.bump_pipeline_min_area(-10, cx));
-    let plus_area = cx.listener(|this, _, _, cx| this.bump_pipeline_min_area(10, cx));
-
-    block = block.child(
-        div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .flex_wrap()
-            .child(stepper_block(
-                "Отступ защиты, px",
-                params.padding.to_string(),
-                params.padding > 0,
-                params.padding < 64,
-                minus_padding,
-                plus_padding,
-            ))
-            .child(stepper_block(
-                "A_min, px",
-                params.min_area.to_string(),
-                params.min_area > 0,
-                params.min_area < 2000,
-                minus_area,
-                plus_area,
-            ))
-            .child(
-                widgets::button(
-                    if params.filter_contours {
-                        "Фильтр контуров: вкл"
-                    } else {
-                        "Фильтр контуров: выкл"
-                    },
-                    ButtonKind::Ghost,
-                    true,
-                )
-                .id("pipeline-contours")
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_pipeline_contours(cx))),
-            ),
-    );
     block
 }
 
-fn hsv_slider(
-    app: &VisualApp,
+/// Ползунок этапа: значение меняется при движении, пересчёт — на отпускании.
+fn param_slider(
     id: &'static str,
     label: &'static str,
-    value: u8,
-    max: u16,
-    channel: HsvChannel,
+    value: String,
+    fraction: f32,
+    color: Rgba,
+    apply: impl Fn(&mut VisualApp, f32, &mut Context<VisualApp>) + 'static,
     cx: &mut Context<VisualApp>,
 ) -> Div {
-    let fraction = value as f32 / max as f32;
-    let change = cx.listener(move |this, fraction: &f32, _, cx| {
-        this.set_pipeline_hsv(channel, *fraction, cx);
-    });
-    let on_change = move |fraction: f32, window: &mut gpui::Window, cx: &mut gpui::App| {
-        change(&fraction, window, cx);
+    let change_weak = cx.weak_entity();
+    let on_change = move |fraction: f32, _window: &mut Window, cx: &mut gpui::App| {
+        let _ = change_weak.update(cx, |this, cx| apply(this, fraction, cx));
     };
-    let weak = cx.weak_entity();
-    let on_release = move |_window: &mut gpui::Window, cx: &mut gpui::App| {
-        let _ = weak.update(cx, |this, cx| this.commit_pipeline(cx));
+    let release_weak = cx.weak_entity();
+    let on_release = move |_window: &mut Window, cx: &mut gpui::App| {
+        let _ = release_weak.update(cx, |this, cx| this.commit_pipeline(cx));
     };
-    let _ = app;
     div()
         .flex()
         .flex_col()
@@ -778,102 +660,111 @@ fn hsv_slider(
                 .justify_between()
                 .gap_2()
                 .child(widgets::faint(label))
-                .child(widgets::muted(value.to_string())),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text())
+                        .child(value),
+                ),
         )
         .child(widgets::slider(
             SharedString::from(id),
-            fraction,
-            theme::accent(),
+            fraction.clamp(0.0, 1.0),
+            color,
             on_change,
             on_release,
         ))
 }
 
-fn preset_chip(active: bool, preset: Preset, cx: &mut Context<VisualApp>) -> Stateful<Div> {
-    let id = format!("pipeline-preset-{}", preset.label());
+fn toggle_chip(
+    label: &'static str,
+    active: bool,
+    id: &'static str,
+    handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
     div()
-        .id(SharedString::from(id))
+        .id(id)
         .flex()
         .items_center()
-        .gap_2()
-        .h(px(26.))
+        .gap_1()
+        .h(px(24.))
         .px_2()
         .rounded(px(6.))
         .border_1()
         .cursor_pointer()
-        .text_xs()
         .bg(if active {
-            theme::accent_soft()
+            theme::selected()
         } else {
-            theme::panel()
+            theme::panel_soft()
         })
         .border_color(if active {
             theme::accent()
         } else {
             theme::border()
         })
-        .text_color(if active {
-            theme::accent()
-        } else {
-            theme::muted()
-        })
         .hover(|style| style.bg(theme::panel_hi()))
-        .on_click(cx.listener(move |this, _, _, cx| this.apply_pipeline_preset(preset, cx)))
+        .on_click(handler)
         .child(widgets::checkbox(active))
-        .child(preset.label())
-}
-
-fn stepper_block(
-    title: &'static str,
-    value: String,
-    minus_enabled: bool,
-    plus_enabled: bool,
-    minus: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-    plus: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(widgets::faint(title))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    widgets::stepper_button("−", minus_enabled)
-                        .id(SharedString::from(format!("minus-{title}")))
-                        .when(minus_enabled, |button| button.on_click(minus)),
-                )
-                .child(
-                    div()
-                        .min_w(px(34.))
-                        .text_sm()
-                        .text_color(theme::text())
-                        .text_center()
-                        .child(value),
-                )
-                .child(
-                    widgets::stepper_button("+", plus_enabled)
-                        .id(SharedString::from(format!("plus-{title}")))
-                        .when(plus_enabled, |button| button.on_click(plus)),
-                ),
+                .text_xs()
+                .text_color(if active {
+                    theme::text()
+                } else {
+                    theme::muted()
+                })
+                .child(label),
         )
 }
 
-fn section_header(title: &'static str, subtitle: &'static str) -> Div {
+fn centered_card(message: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(220.))
+        .rounded(px(10.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border())
+        .child(widgets::muted(message))
+}
+
+fn failed_card(message: String, cx: &mut Context<VisualApp>) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .pt_2()
+        .gap_2()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme::bad_soft())
+        .border_1()
+        .border_color(theme::bad())
         .child(
             div()
                 .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(title),
+                .text_color(theme::bad())
+                .child(message),
         )
-        .child(widgets::faint(subtitle))
+        .child(
+            widgets::button("Повторить", ButtonKind::Ghost, true)
+                .id("retry-pipeline")
+                .on_click(cx.listener(|this, _, _, cx| this.load_pipeline_samples(cx))),
+        )
+}
+
+fn error_banner(message: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded(px(6.))
+        .bg(theme::bad_soft())
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::bad())
+                .child(format!("Не удалось собрать этапы: {message}")),
+        )
 }

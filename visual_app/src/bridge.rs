@@ -84,6 +84,11 @@ pub enum AppEvent {
         generation: u64,
         result: Result<crate::pipeline::StageSet, String>,
     },
+    /// Ход инференса выбранной модели на странице «Пайплайн».
+    PipelineDetection {
+        generation: u64,
+        event: BridgeEvent,
+    },
     /// График сохранён в PNG или выгрузка не удалась.
     Figure {
         key: String,
@@ -183,6 +188,20 @@ pub fn build_request(
         "action": action.key(),
         "model_id": model_id,
         "config": config,
+    })
+}
+
+/// Запрос детекции одного кадра для страницы «Пайплайн»: порог фиксирован
+/// минимальным, чтобы ползунок уверенности только фильтровал готовые рамки.
+pub fn prediction_request(model_id: &str, image: &str, device: &str) -> Value {
+    serde_json::json!({
+        "action": Action::Predict.key(),
+        "model_id": model_id,
+        "config": {
+            "image": image,
+            "conf": PREDICT_MIN_CONF,
+            "device": device,
+        },
     })
 }
 
@@ -334,6 +353,114 @@ pub fn spawn_job(
     });
 
     Ok(handle)
+}
+
+/// Запуск инференса для страницы «Пайплайн».
+///
+/// Отличие от `spawn_job` — собственный канал событий с номером поколения:
+/// смена кадра или модели убивает прежний процесс, а его опоздавшие ответы
+/// не должны перерисовать чужой кадр.
+pub fn spawn_prediction(
+    python: &Path,
+    request: &Value,
+    generation: u64,
+    sender: mpsc::Sender<AppEvent>,
+) -> Result<Arc<Mutex<Child>>, String> {
+    let payload = serde_json::to_vec(request)
+        .map_err(|error| format!("Не удалось сериализовать запрос: {error}"))?;
+    let mut child = command(python)
+        .arg("-u")
+        .arg(bridge_script())
+        .arg("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            format!(
+                "Не удалось запустить Python «{}»: {error}. Укажите интерпретатор в настройках \
+                 или переменной VISUAL_APP_PYTHON.",
+                python.display()
+            )
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload)
+            .map_err(|error| format!("Не удалось передать запрос мосту: {error}"))?;
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let handle = Arc::new(Mutex::new(child));
+
+    if let Some(stdout) = stdout {
+        let sender = sender.clone();
+        let waiter = handle.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(event) = parse_event(&line) {
+                    let _ = sender.send(AppEvent::PipelineDetection { generation, event });
+                }
+            }
+            // Код возврата отправляется после EOF stdout: иначе `Exited` мог бы
+            // обогнать последние события и оставить страницу в загрузке.
+            wait_for_exit(waiter, sender, generation);
+        });
+    } else {
+        wait_for_exit(handle.clone(), sender.clone(), generation);
+    }
+
+    if let Some(stderr) = stderr {
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = sender.send(AppEvent::PipelineDetection {
+                    generation,
+                    event: BridgeEvent::Stderr(line),
+                });
+            }
+        });
+    }
+
+    Ok(handle)
+}
+
+/// Дожидается завершения процесса и сообщает код возврата.
+fn wait_for_exit(
+    waiter: Arc<Mutex<Child>>,
+    sender: mpsc::Sender<AppEvent>,
+    generation: u64,
+) {
+    thread::spawn(move || {
+        let code = loop {
+            let status = match waiter.lock() {
+                Ok(mut child) => match child.try_wait() {
+                    Ok(Some(status)) => Some(status.code()),
+                    Ok(None) => None,
+                    Err(_) => Some(None),
+                },
+                Err(_) => Some(None),
+            };
+            match status {
+                Some(code) => break code,
+                None => thread::sleep(std::time::Duration::from_millis(40)),
+            }
+        };
+        let _ = sender.send(AppEvent::PipelineDetection {
+            generation,
+            event: BridgeEvent::Exited(code),
+        });
+    });
 }
 
 /// Обнаружение окружения выполняется в фоне: импорт библиотек может быть долгим.
@@ -666,6 +793,16 @@ mod tests {
             json!("cpu"),
             "другая модель наследует общий выбор"
         );
+    }
+
+    #[test]
+    fn pipeline_prediction_request_uses_the_minimum_threshold() {
+        let request = prediction_request("yolov8n", "frame.jpg", "mps");
+        assert_eq!(request["action"], json!("predict"));
+        assert_eq!(request["model_id"], json!("yolov8n"));
+        assert_eq!(request["config"]["image"], json!("frame.jpg"));
+        assert_eq!(request["config"]["conf"], json!(PREDICT_MIN_CONF));
+        assert_eq!(request["config"]["device"], json!("mps"));
     }
 
     #[test]
