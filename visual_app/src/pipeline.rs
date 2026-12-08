@@ -114,6 +114,17 @@ pub struct DetectorBox {
     pub score: f32,
     /// xyxy в пикселях исходного изображения.
     pub xyxy: [f32; 4],
+    /// Внешний контур маски в пикселях исходного изображения. Пусто у
+    /// детекторов и у сегментаторов, не вернувших маску для этой детекции.
+    pub mask: Vec<[f32; 2]>,
+}
+
+/// Детекция, приведённая к пикселям предпросмотра. `polygon` непуст, если у
+/// детекции есть маска: тогда защитная область строится по ней, а не по рамке.
+#[derive(Clone, Debug, PartialEq)]
+struct DetectorRegion {
+    xyxy: (f32, f32, f32, f32),
+    polygon: Vec<(f32, f32)>,
 }
 
 /// Ответ детектора для одного кадра; порог применяется локально при отрисовке.
@@ -141,6 +152,21 @@ impl DetectorOutput {
     /// Сколько детекций останется после порога.
     pub fn count_at(&self, conf: f32) -> usize {
         self.tobacco_boxes(conf).len()
+    }
+
+    /// Сколько детекций после порога имеют маску-полигон. У детекторов это
+    /// ноль, у instance-сегментаторов — обычно все.
+    pub fn masks_at(&self, conf: f32) -> usize {
+        self.tobacco_boxes(conf)
+            .iter()
+            .filter(|item| {
+                item.mask.len() >= 3
+                    && item
+                        .mask
+                        .iter()
+                        .all(|[x, y]| x.is_finite() && y.is_finite())
+            })
+            .count()
     }
 }
 
@@ -347,18 +373,28 @@ pub fn render(
     let padding = (params.padding as f32 * scale).round() as u32;
     let min_area = ((params.min_area as f32) * scale * scale).round().max(1.0) as u32;
 
-    let boxes = detections
-        .map(|output| detector_boxes(output, width, height, params.conf))
+    let regions = detections
+        .map(|output| detector_regions(output, width, height, params.conf))
         .unwrap_or_default();
+    let boxes: Vec<(f32, f32, f32, f32)> = regions.iter().map(|region| region.xyxy).collect();
     // Эталонные рамки нужны и при выключенном сравнении: по их числу
     // интерфейс подсказывает, есть ли разметка у кадра.
     let gt_boxes = source.gt_boxes.as_slice();
     let truth = source.truth.as_deref().map(|value| value.as_slice());
     let (matched_boxes, extra_boxes, missed_boxes) = match_boxes(&boxes, gt_boxes);
     let mut protection = vec![false; (width * height) as usize];
-    for (x0, y0, x1, y1) in &boxes {
-        fill_protection(&mut protection, width, height, *x0, *y0, *x1, *y1, padding);
+    for region in &regions {
+        fill_region(&mut protection, width, height, region);
     }
+    // Отступ — расширение объединения областей на p пикселей: для рамок это
+    // прежний прямоугольник с полями, для полигонов — та же маска, утолщённая
+    // во все стороны. Одна операция на весь кадр дешевле, чем обход на каждую
+    // детекцию, и одинаково обрабатывает пересекающиеся маски.
+    let protection = if padding > 0 {
+        dilate_mask(&protection, width, height, padding)
+    } else {
+        protection
+    };
     let vegetation = vegetation_mask_from_hsv(&source.hsv, &params);
     // Без детекций защитной области нет: показывать растительность как итоговую
     // маску сорняков было бы неверно.
@@ -392,6 +428,24 @@ pub fn render(
 
     let frame = dataset::preview_from_rgba(base.clone(), source_width, source_height);
     let mut detection_canvas = base.clone();
+    // У сегментатора показываем саму маску: иначе панель «Детектор» не
+    // позволяет понять, почему защитная область уже рамки. Заливка слабая,
+    // контур и рамка остаются читаемыми поверх листвы.
+    let masked = regions.iter().any(|region| region.polygon.len() >= 3);
+    if masked {
+        let mut filled = vec![false; (width * height) as usize];
+        for region in &regions {
+            if region.polygon.len() >= 3 {
+                fill_polygon(&mut filled, width, height, &region.polygon);
+            }
+        }
+        detection_canvas = overlay(&detection_canvas, &filled, BOX_RGBA, 0.20);
+        for region in &regions {
+            if region.polygon.len() >= 3 {
+                draw_polyline_on(&mut detection_canvas, &region.polygon, BOX_RGBA, 2);
+            }
+        }
+    }
     draw_boxes_on(&mut detection_canvas, &boxes, BOX_RGBA, 2);
     if options.compare_detection {
         // Углы поверх полных рамок модели: совпадающие боксы не перекрывают
@@ -444,13 +498,15 @@ fn scaled_size(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     )
 }
 
-/// Рамки детектора в пикселях предпросмотра, уже отфильтрованные по порогу.
-fn detector_boxes(
+/// Детекции детектора или instance-сегментатора в пикселях предпросмотра,
+/// уже отфильтрованные по порогу. У сегментатора вместе с рамкой приходит
+/// полигон маски; если маска не пришла или повреждена, остаётся рамка.
+fn detector_regions(
     output: &DetectorOutput,
     width: u32,
     height: u32,
     conf: f32,
-) -> Vec<(f32, f32, f32, f32)> {
+) -> Vec<DetectorRegion> {
     let source_width = output.width.max(1) as f32;
     let source_height = output.height.max(1) as f32;
     let sx = width as f32 / source_width;
@@ -468,26 +524,45 @@ fn detector_boxes(
             if right <= left || bottom <= top {
                 return None;
             }
-            Some((left, top, right, bottom))
+            // Одна нечисловая точка делает полигон непригодным: выбрасывать её
+            // из контура нельзя, иначе заливка поедет. Такая детекция
+            // защищается прямоугольником.
+            let polygon = if item.mask.len() >= 3
+                && item
+                    .mask
+                    .iter()
+                    .all(|[x, y]| x.is_finite() && y.is_finite())
+            {
+                item.mask
+                    .iter()
+                    .map(|[x, y]| (x * sx, y * sy))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(DetectorRegion {
+                xyxy: (left, top, right, bottom),
+                polygon,
+            })
         })
         .collect()
 }
 
-fn fill_protection(
-    mask: &mut [bool],
-    width: u32,
-    height: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    padding: u32,
-) {
-    let pad = padding as f32;
-    let left = (x0.min(x1) - pad).floor().clamp(0.0, width as f32) as u32;
-    let top = (y0.min(y1) - pad).floor().clamp(0.0, height as f32) as u32;
-    let right = (x0.max(x1) + pad).ceil().clamp(0.0, width as f32) as u32;
-    let bottom = (y0.max(y1) + pad).ceil().clamp(0.0, height as f32) as u32;
+/// Защитная область одной детекции без отступа: полигон маски, иначе рамка.
+fn fill_region(mask: &mut [bool], width: u32, height: u32, region: &DetectorRegion) {
+    if region.polygon.len() >= 3 {
+        fill_polygon(mask, width, height, &region.polygon);
+    } else {
+        fill_box(mask, width, height, region.xyxy);
+    }
+}
+
+fn fill_box(mask: &mut [bool], width: u32, height: u32, xyxy: (f32, f32, f32, f32)) {
+    let (x0, y0, x1, y1) = xyxy;
+    let left = x0.min(x1).floor().clamp(0.0, width as f32) as u32;
+    let top = y0.min(y1).floor().clamp(0.0, height as f32) as u32;
+    let right = x0.max(x1).ceil().clamp(0.0, width as f32) as u32;
+    let bottom = y0.max(y1).ceil().clamp(0.0, height as f32) as u32;
     if right <= left || bottom <= top {
         return;
     }
@@ -497,6 +572,121 @@ fn fill_protection(
             mask[row + x as usize] = true;
         }
     }
+}
+
+/// Заливка полигона по правилу чётности на центрах пикселей: тот же результат,
+/// что у бинарной маски сегментатора, уменьшенной до предпросмотра.
+fn fill_polygon(mask: &mut [bool], width: u32, height: u32, points: &[(f32, f32)]) {
+    if points.len() < 3 {
+        return;
+    }
+    let min_y = points.iter().map(|(_, y)| *y).fold(f32::INFINITY, f32::min);
+    let max_y = points
+        .iter()
+        .map(|(_, y)| *y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !(min_y.is_finite() && max_y.is_finite()) {
+        return;
+    }
+    let top = min_y.floor().clamp(0.0, height as f32) as u32;
+    let bottom = max_y.ceil().clamp(0.0, height as f32) as u32;
+    let mut crossings: Vec<f32> = Vec::new();
+    for y in top..bottom {
+        let scan = y as f32 + 0.5;
+        crossings.clear();
+        for index in 0..points.len() {
+            let (x1, y1) = points[index];
+            let (x2, y2) = points[(index + 1) % points.len()];
+            // Полуоткрытое правило: вершина на строке разметки считается один
+            // раз, поэтому горизонтальные рёбра не дают двойных пересечений.
+            if (y1 <= scan && y2 > scan) || (y2 <= scan && y1 > scan) {
+                let t = (scan - y1) / (y2 - y1);
+                let x = x1 + t * (x2 - x1);
+                if x.is_finite() {
+                    crossings.push(x);
+                }
+            }
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in crossings.chunks_exact(2) {
+            let (left, right) = (pair[0], pair[1]);
+            if !(left.is_finite() && right.is_finite()) || right <= left {
+                continue;
+            }
+            let start = left.floor().clamp(0.0, width as f32) as u32;
+            let end = right.ceil().clamp(0.0, width as f32) as u32;
+            let row = (y * width) as usize;
+            for x in start..end {
+                let center = x as f32 + 0.5;
+                if center >= left && center < right {
+                    mask[row + x as usize] = true;
+                }
+            }
+        }
+    }
+}
+
+/// Расширение двоичной маски квадратом радиуса `radius`. Для рамок это в
+/// точности прежний прямоугольник с полями p (floor(x0-p)…ceil(x1+p)), для
+/// полигонов — та же маска, утолщённая на p во все стороны.
+fn dilate_mask(mask: &[bool], width: u32, height: u32, radius: u32) -> Vec<bool> {
+    let (w, h) = (width as usize, height as usize);
+    if radius == 0 || w == 0 || h == 0 || mask.len() < w * h {
+        return mask.to_vec();
+    }
+    let r = radius as usize;
+    let mut horizontal = vec![false; mask.len()];
+    let mut row = vec![false; w];
+    for y in 0..h {
+        let slice = &mask[y * w..(y + 1) * w];
+        let mut count = slice[..=r.min(w - 1)]
+            .iter()
+            .filter(|value| **value)
+            .count();
+        for x in 0..w {
+            row[x] = count > 0;
+            if x + r + 1 < w && slice[x + r + 1] {
+                count += 1;
+            }
+            if x >= r && slice[x - r] {
+                count -= 1;
+            }
+        }
+        horizontal[y * w..(y + 1) * w].copy_from_slice(&row);
+    }
+    let mut out = vec![false; mask.len()];
+    let mut counts = vec![0usize; w];
+    for yy in 0..=r.min(h - 1) {
+        for x in 0..w {
+            if horizontal[yy * w + x] {
+                counts[x] += 1;
+            }
+        }
+    }
+    let mut column = vec![false; w];
+    for y in 0..h {
+        for x in 0..w {
+            column[x] = counts[x] > 0;
+        }
+        out[y * w..(y + 1) * w].copy_from_slice(&column);
+        if y + r + 1 < h {
+            let add = (y + r + 1) * w;
+            for x in 0..w {
+                if horizontal[add + x] {
+                    counts[x] += 1;
+                }
+            }
+        }
+        if y >= r {
+            let remove = (y - r) * w;
+            for x in 0..w {
+                if horizontal[remove + x] {
+                    counts[x] -= 1;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// HSV-маска по границам OpenCV: H 0…179, S и V 0…255, границы включительные.
@@ -741,6 +931,55 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f32> {
         None
     } else {
         Some(numerator as f32 / denominator as f32)
+    }
+}
+
+/// Контур маски сегментатора. Толщина задаётся квадратом вокруг каждой точки
+/// отрезка: полигон приходит уже упрощённым, поэтому шаг вдоль ребра дешёвый.
+fn draw_polyline_on(
+    canvas: &mut RgbaImage,
+    points: &[(f32, f32)],
+    color: [u8; 3],
+    thickness: u32,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let color = Rgba([color[0], color[1], color[2], 255]);
+    let half = (thickness.max(1) / 2) as i64;
+    let max_x = canvas.width() as f32 + 1.0;
+    let max_y = canvas.height() as f32 + 1.0;
+    for index in 0..points.len() {
+        let (x1, y1) = points[index];
+        let (x2, y2) = points[(index + 1) % points.len()];
+        if !(x1.is_finite()
+            && y1.is_finite()
+            && x2.is_finite()
+            && y2.is_finite())
+        {
+            continue;
+        }
+        // Контур, вышедший за кадр, обрезаем по краям: иначе огромная
+        // координата от повреждённой маски превратила бы шаг вдоль ребра в
+        // миллиарды итераций.
+        let (x1, y1) = (x1.clamp(-1.0, max_x), y1.clamp(-1.0, max_y));
+        let (x2, y2) = (x2.clamp(-1.0, max_x), y2.clamp(-1.0, max_y));
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as u32;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            let x = (x1 + dx * t).round() as i64;
+            let y = (y1 + dy * t).round() as i64;
+            for oy in -half..=half {
+                for ox in -half..=half {
+                    let (px, py) = (x + ox, y + oy);
+                    if px >= 0 && py >= 0 && px < canvas.width() as i64 && py < canvas.height() as i64
+                    {
+                        put(canvas, px as u32, py as u32, color);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1002,10 +1241,88 @@ mod tests {
     #[test]
     fn protection_is_padded_and_clipped() {
         let mut mask = vec![false; 100];
-        fill_protection(&mut mask, 10, 10, 2.0, 2.0, 4.0, 4.0, 2);
-        assert!(mask[0]);
-        assert!(mask[5 * 10 + 5]);
-        assert!(!mask[9 * 10 + 9]);
+        fill_box(&mut mask, 10, 10, (2.0, 2.0, 4.0, 4.0));
+        let padded = dilate_mask(&mask, 10, 10, 2);
+        assert!(padded[0]);
+        assert!(padded[5 * 10 + 5]);
+        assert!(!padded[9 * 10 + 9]);
+        // Отступ не расширяет кадр: маска остаётся тех же размеров.
+        assert_eq!(padded.len(), 100);
+    }
+
+    #[test]
+    fn polygon_fill_is_inside_the_contour_only() {
+        let (width, height) = (11u32, 11u32);
+        let mut mask = vec![false; 121];
+        let diamond = [(5.0, 1.0), (9.0, 5.0), (5.0, 9.0), (1.0, 5.0)];
+        fill_polygon(&mut mask, width, height, &diamond);
+        assert!(mask[5 * 11 + 5], "центр ромба");
+        assert!(mask[5 * 11 + 6], "пиксель внутри ромба");
+        assert!(!mask[1 * 11 + 1], "угол рамки не должен заливаться");
+        assert!(!mask[1 * 11 + 9], "угол рамки не должен заливаться");
+    }
+
+    #[test]
+    fn protection_polygon_wins_over_its_box() {
+        let region = DetectorRegion {
+            xyxy: (1.0, 1.0, 9.0, 9.0),
+            polygon: vec![(5.0, 1.0), (9.0, 5.0), (5.0, 9.0), (1.0, 5.0)],
+        };
+        let mut mask = vec![false; 100];
+        fill_region(&mut mask, 10, 10, &region);
+        assert!(mask[5 * 10 + 5], "центр маски");
+        assert!(!mask[1 * 10 + 1], "вне полигона, но внутри рамки");
+        assert!(!mask[8 * 10 + 8], "вне полигона, но внутри рамки");
+    }
+
+    #[test]
+    fn mask_polygons_are_scaled_and_padded() {
+        let output = DetectorOutput {
+            width: 100,
+            height: 100,
+            boxes: vec![DetectorBox {
+                class_id: 0,
+                label: "tobacco".into(),
+                score: 0.9,
+                xyxy: [20.0, 20.0, 60.0, 60.0],
+                mask: vec![[40.0, 20.0], [60.0, 40.0], [40.0, 60.0], [20.0, 40.0]],
+            }],
+            ..DetectorOutput::default()
+        };
+        let regions = detector_regions(&output, 50, 50, 0.25);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].xyxy, (10.0, 10.0, 30.0, 30.0));
+        assert_eq!(regions[0].polygon.len(), 4);
+        assert_eq!(regions[0].polygon[1], (30.0, 20.0));
+
+        let mut mask = vec![false; 2500];
+        fill_region(&mut mask, 50, 50, &regions[0]);
+        assert!(mask[20 * 50 + 20], "центр уменьшенного полигона");
+        assert!(!mask[11 * 50 + 11], "угол уменьшенной рамки");
+        let padded = dilate_mask(&mask, 50, 50, 2);
+        assert!(padded[20 * 50 + 8], "отступ вокруг маски, а не рамки");
+        assert!(output.masks_at(0.25) == 1);
+    }
+
+    #[test]
+    fn detection_without_mask_falls_back_to_box() {
+        let output = DetectorOutput {
+            width: 10,
+            height: 10,
+            boxes: vec![DetectorBox {
+                class_id: 0,
+                label: "tobacco".into(),
+                score: 0.9,
+                xyxy: [2.0, 2.0, 6.0, 6.0],
+                mask: vec![[2.0, 2.0], [f32::NAN, 4.0], [6.0, 2.0]],
+            }],
+            ..DetectorOutput::default()
+        };
+        let regions = detector_regions(&output, 10, 10, 0.25);
+        assert_eq!(regions.len(), 1);
+        assert!(regions[0].polygon.is_empty(), "битая маска отброшена");
+        assert_eq!(regions[0].xyxy, (2.0, 2.0, 6.0, 6.0));
+        assert_eq!(output.masks_at(0.25), 0);
     }
 
     #[test]
@@ -1020,25 +1337,28 @@ mod tests {
                     label: "tobacco".into(),
                     score: 0.8,
                     xyxy: [10.0, 10.0, 40.0, 40.0],
+                    mask: Vec::new(),
                 },
                 DetectorBox {
                     class_id: 0,
                     label: "tobacco".into(),
                     score: 0.2,
                     xyxy: [50.0, 50.0, 80.0, 80.0],
+                    mask: Vec::new(),
                 },
                 DetectorBox {
                     class_id: 1,
                     label: "person".into(),
                     score: 0.9,
                     xyxy: [0.0, 0.0, 10.0, 10.0],
+                    mask: Vec::new(),
                 },
             ],
             ..DetectorOutput::default()
         };
-        let boxes = detector_boxes(&output, 200, 200, 0.25);
-        assert_eq!(boxes.len(), 1);
-        assert_eq!(boxes[0], (20.0, 20.0, 80.0, 80.0));
+        let regions = detector_regions(&output, 200, 200, 0.25);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].xyxy, (20.0, 20.0, 80.0, 80.0));
         assert_eq!(output.count_at(0.25), 1);
     }
 

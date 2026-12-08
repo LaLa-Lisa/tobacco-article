@@ -1,9 +1,10 @@
 //! Страница «Пайплайн»: детектор табака и четыре маски одного кадра.
 //!
-//! Сверху выбирается модель детектора, ниже пять этапов идут в один ряд:
-//! исходный кадр, рамки модели, защитная область, HSV-маска и итоговая маска
-//! сорняков. У каждого этапа свои настройки; они пересчитывают только этот
-//! кадр и не перезапускают модель, кроме смены самой модели.
+//! Сверху выбирается модель табака — детектор или instance-сегментатор, — ниже
+//! пять этапов идут в один ряд: исходный кадр, рамки и маски модели, защитная
+//! область, HSV-маска и итоговая маска сорняков. У каждого этапа свои настройки;
+//! они пересчитывают только этот кадр и не перезапускают модель, кроме смены
+//! самой модели.
 
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ fn model_select(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     let open = app.pipeline.detector_menu_open;
     let label = match current_model {
         Some(model) => model.id.clone(),
-        None if models.is_empty() => "Нет обученных детекторов".to_string(),
+        None if models.is_empty() => "Нет обученных моделей табака".to_string(),
         None => "Выберите модель".to_string(),
     };
 
@@ -129,7 +130,7 @@ fn model_select(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
         .flex_col()
         .gap_1()
         .w(px(285.))
-        .child(widgets::faint("Модель детектора табака"))
+        .child(widgets::faint("Модель табака: детекция или сегментация"))
         .child(trigger);
 
     if open {
@@ -214,6 +215,11 @@ fn model_summary(app: &VisualApp) -> Div {
         theme::ok(),
         theme::panel_soft(),
     ));
+    row = row.child(widgets::chip(
+        model.task_label(),
+        theme::muted(),
+        theme::panel_soft(),
+    ));
     if let Some(metric) = &model.metric {
         row = row.child(widgets::chip(metric.label(), theme::accent(), theme::accent_soft()));
     }
@@ -253,6 +259,14 @@ fn stage_view(
 ) -> StageView {
     let stages = app.pipeline.stages.as_ref();
     let detections_ready = app.pipeline.detections.is_some();
+    // Подпись этапов зависит от задачи модели: детектор даёт только рамки,
+    // instance-сегментатор — ещё и полигоны масок.
+    let segmented = app
+        .pipeline
+        .detector_model
+        .as_deref()
+        .and_then(|id| app.models.iter().find(|model| model.id == id))
+        .is_some_and(|model| model.task == "segment");
     let detection_placeholder = if app.pipeline.detection_error.is_some() {
         "Детектор не дал рамок".to_string()
     } else {
@@ -270,7 +284,11 @@ fn stage_view(
         },
         1 => StageView {
             title: "Детектор табака",
-            subtitle: "рамки выбранной модели",
+            subtitle: if segmented {
+                "рамки и маски модели"
+            } else {
+                "рамки выбранной модели"
+            },
             image: if detections_ready {
                 stages.map(|set| set.detection.image.clone())
             } else {
@@ -282,7 +300,11 @@ fn stage_view(
         },
         2 => StageView {
             title: "Защитная область",
-            subtitle: "рамки с отступом",
+            subtitle: if segmented {
+                "маски с отступом"
+            } else {
+                "рамки с отступом"
+            },
             image: if detections_ready {
                 stages.map(|set| set.protection.image.clone())
             } else {
@@ -675,14 +697,16 @@ fn detector_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     }
 
     if let Some(detections) = app.pipeline.detections.as_ref() {
-        let mut details = vec![
-            format!(
-                "{} рамок из {}",
-                detections.count_at(params.conf),
-                detections.boxes.len()
-            ),
-            format!("{:.0} мс", detections.elapsed_s * 1000.0),
-        ];
+        let masks = detections.masks_at(params.conf);
+        let mut details = vec![format!(
+            "{} рамок из {}",
+            detections.count_at(params.conf),
+            detections.boxes.len()
+        )];
+        if masks > 0 {
+            details.push(format!("{masks} масок"));
+        }
+        details.push(format!("{:.0} мс", detections.elapsed_s * 1000.0));
         if !detections.device.is_empty() {
             details.push(detections.device.clone());
         }
@@ -746,7 +770,7 @@ fn protection_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             |this, fraction, cx| this.set_pipeline_padding(fraction, cx),
             cx,
         ))
-        .child(widgets::faint("объединение рамок, расширенное на p"))
+        .child(widgets::faint("объединение масок и рамок, расширенное на p"))
 }
 
 fn hsv_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {

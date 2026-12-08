@@ -1457,11 +1457,13 @@ impl VisualApp {
     // --- страница «Пайплайн» ---
 
     /// Модели, которые можно выбрать детектором табака: обученные на текущем
-    /// датасете и поддерживающие инференс.
+    /// датасете, поддерживающие инференс и возвращающие рамки. Instance-
+    /// сегментаторы подходят на равных: их полигоны становятся защитной
+    /// областью, а если маска не пришла — используется рамка.
     pub fn pipeline_detector_models(&self) -> Vec<&ModelInfo> {
         self.models
             .iter()
-            .filter(|model| model.task == "detect" && model.predictable && model.trained)
+            .filter(|model| model.is_pipeline_detector())
             .collect()
     }
 
@@ -1746,6 +1748,11 @@ impl VisualApp {
                         item.xyxy[2] as f32,
                         item.xyxy[3] as f32,
                     ],
+                    mask: item
+                        .mask
+                        .iter()
+                        .map(|[x, y]| [*x as f32, *y as f32])
+                        .collect(),
                 })
                 .collect(),
             device: summary.device.clone(),

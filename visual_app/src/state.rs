@@ -428,6 +428,14 @@ impl ModelInfo {
             .filter(|reason| !reason.is_empty())
     }
 
+    /// Может ли модель давать защитную область на странице «Пайплайн»:
+    /// обучена, поддерживает инференс и возвращает рамки. Это обычные
+    /// детекторы и instance-сегментаторы; их полигоны маски становятся
+    /// защитой. Семантические модели и модели с подсказками не подходят.
+    pub fn is_pipeline_detector(&self) -> bool {
+        matches!(self.task.as_str(), "detect" | "segment") && self.predictable && self.trained
+    }
+
     pub fn run_named(&self, name: &str) -> Option<&RunSummary> {
         self.runs.iter().find(|run| run.name == name)
     }
@@ -1365,6 +1373,43 @@ mod tests {
         let bare: ModelInfo = serde_json::from_str(r#"{"id": "m", "task": "detect"}"#).unwrap();
         assert!(bare.metric.is_none());
         assert!(bare.fps.is_none());
+    }
+
+    #[test]
+    fn pipeline_detectors_include_trained_segmentation_models() {
+        let model = |raw: &str| -> ModelInfo { serde_json::from_str(raw).unwrap() };
+        assert!(model(
+            r#"{"id":"yolov8n","task":"detect","trained":true,"predictable":true}"#
+        )
+        .is_pipeline_detector());
+        assert!(model(
+            r#"{"id":"yolov8n-seg","task":"segment","trained":true,"predictable":true}"#
+        )
+        .is_pipeline_detector());
+        assert!(
+            !model(r#"{"id":"yolov8n-seg","task":"segment","trained":false,"predictable":true}"#)
+                .is_pipeline_detector(),
+            "необученная сегментация не даёт защиту по датасету"
+        );
+        assert!(
+            !model(r#"{"id":"rtmdet-ins","task":"segment","trained":true,"predictable":false}"#)
+                .is_pipeline_detector(),
+            "без инференса модель не источник детекций"
+        );
+        assert!(
+            !model(r#"{"id":"yolo26n-sem","task":"semantic","trained":true,"predictable":true}"#)
+                .is_pipeline_detector(),
+            "семантическая карта классов не заменяет рамки"
+        );
+        assert!(
+            !model(r#"{"id":"sam","task":"prompt_segment","trained":true,"predictable":true}"#)
+                .is_pipeline_detector(),
+            "моделям с подсказками нужны точки или текст"
+        );
+        assert!(
+            !model(r#"{"id":"yolov8n","task":"detect","trained":true,"predictable":false}"#)
+                .is_pipeline_detector()
+        );
     }
 
     #[test]
