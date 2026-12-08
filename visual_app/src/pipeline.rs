@@ -6,15 +6,17 @@
 //! локально; это позволяет двигать пороги без повторного запуска модели.
 //! Формулы метрик повторяют `manual_notebooks/scripts/weed_masks.py`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::{DynamicImage, Rgba, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 
 use crate::dataset::{self, DatasetImage, PreviewImage};
 
-/// Длинная сторона панели: пять этапов рисуются рядом, больше не нужно.
-pub const STAGE_MAX_SIDE: u32 = 820;
+/// Длинная сторона панели: пять карточек стоят рядом, и превью занимает
+/// примерно 200–400 px на экране. Меньше пикселей — плавнее перетаскивание.
+pub const STAGE_MAX_SIDE: u32 = 400;
 /// Значение маски табака и сорняка в семантической разметке.
 pub const CLASS_TOBACCO: u8 = 1;
 pub const CLASS_WEED: u8 = 2;
@@ -129,6 +131,50 @@ fn is_tobacco(item: &DetectorBox) -> bool {
     item.class_id == 0 && (item.label.is_empty() || item.label.eq_ignore_ascii_case("tobacco"))
 }
 
+/// Декодированный кадр и его HSV-каналы. Пересчёт ползунка берёт этот кэш,
+/// поэтому цветовое преобразование выполняется один раз на кадр.
+#[derive(Clone, Debug)]
+pub struct SourceImage {
+    pub path: PathBuf,
+    pub base: Arc<RgbaImage>,
+    /// HSV каждого пикселя: H 0…179, S и V 0…255.
+    pub hsv: Arc<Vec<(u8, u8, u8)>>,
+    pub source_width: u32,
+    pub source_height: u32,
+}
+
+impl SourceImage {
+    fn load(sample: &PipelineSample) -> Result<Self, String> {
+        let source = image::open(&sample.item.image).map_err(|error| {
+            format!(
+                "Не удалось открыть {}: {error}",
+                sample.item.image.display()
+            )
+        })?;
+        let source_width = source.width();
+        let source_height = source.height();
+        let (width, height) = scaled_size(source_width, source_height, STAGE_MAX_SIDE);
+        let base = if (width, height) != (source_width, source_height) {
+            source
+                .resize_exact(width, height, FilterType::Triangle)
+                .to_rgba8()
+        } else {
+            source.to_rgba8()
+        };
+        let hsv = base
+            .pixels()
+            .map(|pixel| rgb_to_hsv(pixel[0], pixel[1], pixel[2]))
+            .collect();
+        Ok(Self {
+            path: sample.item.image.clone(),
+            base: Arc::new(base),
+            hsv: Arc::new(hsv),
+            source_width,
+            source_height,
+        })
+    }
+}
+
 /// Изображение выборки, на котором показываются этапы.
 #[derive(Clone, Debug)]
 pub struct PipelineSample {
@@ -206,6 +252,8 @@ pub struct StageSet {
     pub width: u32,
     pub height: u32,
     pub stats: StageStats,
+    /// Исходный кадр и HSV: повторные пересчёты ползунков не перечитывают файл.
+    pub source: SourceImage,
 }
 
 impl StageSet {
@@ -231,20 +279,18 @@ pub fn render(
     params: PipelineParams,
     detections: Option<&DetectorOutput>,
     mask_only: bool,
+    cached: Option<&SourceImage>,
 ) -> Result<StageSet, String> {
     let params = params.sanitized();
-    let source = image::open(&sample.item.image)
-        .map_err(|error| format!("Не удалось открыть {}: {error}", sample.item.image.display()))?;
-    let source_width = source.width();
-    let source_height = source.height();
-    let (width, height) = scaled_size(source_width, source_height, STAGE_MAX_SIDE);
-    let base = if (width, height) != (source_width, source_height) {
-        source
-            .resize_exact(width, height, FilterType::Triangle)
-            .to_rgba8()
-    } else {
-        source.to_rgba8()
+    let source = match cached {
+        Some(source) if source.path == sample.item.image => source.clone(),
+        _ => SourceImage::load(sample)?,
     };
+    let source_width = source.source_width;
+    let source_height = source.source_height;
+    let width = source.base.width();
+    let height = source.base.height();
+    let base = source.base.as_ref();
     // Параметры конфигурации заданы в пикселях исходного кадра: на уменьшенном
     // предпросмотре отступ и площадь контура масштабируются вместе с кадром.
     let scale = width as f32 / source_width.max(1) as f32;
@@ -258,7 +304,7 @@ pub fn render(
     for (x0, y0, x1, y1) in &boxes {
         fill_protection(&mut protection, width, height, *x0, *y0, *x1, *y1, padding);
     }
-    let vegetation = vegetation_mask(&base, &params);
+    let vegetation = vegetation_mask_from_hsv(&source.hsv, &params);
     // Без детекций защитной области нет: показывать растительность как итоговую
     // маску сорняков было бы неверно.
     let mut weeds: Vec<bool> = if detections.is_some() {
@@ -292,21 +338,21 @@ pub fn render(
 
     let frame = dataset::preview_from_rgba(base.clone(), source_width, source_height);
     let detection_panel =
-        dataset::preview_from_rgba(draw_boxes(&base, &boxes), source_width, source_height);
+        dataset::preview_from_rgba(draw_boxes(base, &boxes), source_width, source_height);
     let protection_panel = dataset::preview_from_rgba(
-        overlay(&base, &protection, PROTECTION_RGBA, PROTECTION_ALPHA),
+        overlay(base, &protection, PROTECTION_RGBA, PROTECTION_ALPHA),
         source_width,
         source_height,
     );
     let vegetation_canvas = if mask_only {
         binary_mask(&vegetation, width, height)
     } else {
-        overlay(&base, &vegetation, VEGETATION_RGBA, VEGETATION_ALPHA)
+        overlay(base, &vegetation, VEGETATION_RGBA, VEGETATION_ALPHA)
     };
     let vegetation_panel =
         dataset::preview_from_rgba(vegetation_canvas, source_width, source_height);
     let weeds_panel = dataset::preview_from_rgba(
-        overlay(&base, &weeds, WEEDS_RGBA, WEEDS_ALPHA),
+        overlay(base, &weeds, WEEDS_RGBA, WEEDS_ALPHA),
         source_width,
         source_height,
     );
@@ -320,6 +366,7 @@ pub fn render(
         width,
         height,
         stats,
+        source,
     })
 }
 
@@ -387,13 +434,15 @@ fn fill_protection(
 }
 
 /// HSV-маска по границам OpenCV: H 0…179, S и V 0…255, границы включительные.
-fn vegetation_mask(base: &RgbaImage, params: &PipelineParams) -> Vec<bool> {
-    let mut mask = Vec::with_capacity((base.width() * base.height()) as usize);
-    for pixel in base.pixels() {
-        let (h, s, v) = rgb_to_hsv(pixel[0], pixel[1], pixel[2]);
-        mask.push(h >= params.h_min && h <= params.h_max && s >= params.s_min && v >= params.v_min);
-    }
-    mask
+fn vegetation_mask_from_hsv(hsv: &[(u8, u8, u8)], params: &PipelineParams) -> Vec<bool> {
+    hsv.iter()
+        .map(|(h, s, v)| {
+            *h >= params.h_min
+                && *h <= params.h_max
+                && *s >= params.s_min
+                && *v >= params.v_min
+        })
+        .collect()
 }
 
 /// Перевод RGB в HSV так же, как `cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)`.
@@ -429,7 +478,7 @@ pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 fn filter_components(mask: &mut [bool], width: u32, height: u32, min_area: u32) -> (usize, usize) {
     let total = (width * height) as usize;
     let mut seen = vec![false; total];
-    let mut stack: Vec<usize> = Vec::new();
+    let mut stack: Vec<(u32, u32)> = Vec::new();
     let mut component: Vec<usize> = Vec::new();
     let mut kept = 0usize;
     let mut removed = 0usize;
@@ -439,12 +488,12 @@ fn filter_components(mask: &mut [bool], width: u32, height: u32, min_area: u32) 
         }
         component.clear();
         stack.clear();
-        stack.push(start);
+        let start_x = start as u32 % width;
+        let start_y = start as u32 / width;
+        stack.push((start_x, start_y));
         seen[start] = true;
-        while let Some(index) = stack.pop() {
-            component.push(index);
-            let x = index % width as usize;
-            let y = index / width as usize;
+        while let Some((x, y)) = stack.pop() {
+            component.push((y * width + x) as usize);
             // Восемь соседей: так же связывает пиксели `findContours`/CCL в OpenCV.
             for (dx, dy) in [
                 (-1i64, -1i64),
@@ -461,10 +510,10 @@ fn filter_components(mask: &mut [bool], width: u32, height: u32, min_area: u32) 
                 if nx < 0 || ny < 0 || nx >= width as i64 || ny >= height as i64 {
                     continue;
                 }
-                let next = ny as usize * width as usize + nx as usize;
+                let next = (ny as u32 * width + nx as u32) as usize;
                 if mask[next] && !seen[next] {
                     seen[next] = true;
-                    stack.push(next);
+                    stack.push((nx as u32, ny as u32));
                 }
             }
         }
@@ -599,20 +648,21 @@ fn draw_boxes(base: &RgbaImage, boxes: &[(f32, f32, f32, f32)]) -> RgbaImage {
 
 fn overlay(base: &RgbaImage, mask: &[bool], color: [u8; 3], alpha: f32) -> RgbaImage {
     let mut canvas = base.clone();
-    let (width, height) = (canvas.width(), canvas.height());
-    for y in 0..height {
-        for x in 0..width {
-            let index = (y * width + x) as usize;
-            if !mask.get(index).copied().unwrap_or(false) {
-                continue;
-            }
-            let pixel = canvas.get_pixel_mut(x, y);
-            for channel in 0..3 {
-                pixel[channel] = ((1.0 - alpha) * pixel[channel] as f32
-                    + alpha * color[channel] as f32)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
+    let keep = 1.0 - alpha;
+    let tint = [
+        alpha * color[0] as f32,
+        alpha * color[1] as f32,
+        alpha * color[2] as f32,
+    ];
+    let data: &mut [u8] = canvas.as_mut();
+    for (index, pixel) in data.chunks_exact_mut(4).enumerate() {
+        if !mask.get(index).copied().unwrap_or(false) {
+            continue;
+        }
+        for channel in 0..3 {
+            pixel[channel] = (keep * pixel[channel] as f32 + tint[channel])
+                .round()
+                .clamp(0.0, 255.0) as u8;
         }
     }
     canvas
@@ -621,11 +671,10 @@ fn overlay(base: &RgbaImage, mask: &[bool], color: [u8; 3], alpha: f32) -> RgbaI
 /// Чёрно-белая маска: белое — пиксель проходит HSV-порог, чёрное — нет.
 fn binary_mask(mask: &[bool], width: u32, height: u32) -> RgbaImage {
     let mut canvas = RgbaImage::new(width, height);
-    for (index, on) in mask.iter().enumerate() {
+    let data: &mut [u8] = canvas.as_mut();
+    for (pixel, on) in data.chunks_exact_mut(4).zip(mask.iter()) {
         let value = if *on { 255 } else { 0 };
-        let x = index as u32 % width.max(1);
-        let y = index as u32 / width.max(1);
-        canvas.put_pixel(x, y, Rgba([value, value, value, 255]));
+        pixel.copy_from_slice(&[value, value, value, 255]);
     }
     canvas
 }
@@ -675,7 +724,11 @@ mod tests {
     #[test]
     fn green_pixels_pass_the_default_threshold() {
         let base = RgbaImage::from_pixel(2, 1, Rgba([40, 160, 60, 255]));
-        let mask = vegetation_mask(&base, &PipelineParams::default());
+        let hsv: Vec<_> = base
+            .pixels()
+            .map(|pixel| rgb_to_hsv(pixel[0], pixel[1], pixel[2]))
+            .collect();
+        let mask = vegetation_mask_from_hsv(&hsv, &PipelineParams::default());
         assert!(mask[0] && mask[1]);
     }
 
@@ -743,6 +796,45 @@ mod tests {
         assert_eq!(image.get_pixel(0, 0)[0], 255);
         assert_eq!(image.get_pixel(1, 0)[0], 0);
         assert_eq!(image.get_pixel(0, 1)[0], 255);
+    }
+
+    #[test]
+    fn cached_source_is_used_after_the_file_disappears() {
+        let path = std::env::temp_dir().join(format!(
+            "visual_app_pipeline_source_{}.png",
+            std::process::id()
+        ));
+        let canvas = RgbaImage::from_pixel(8, 6, Rgba([40, 160, 60, 255]));
+        canvas.save(&path).expect("временный кадр");
+        let sample = PipelineSample {
+            item: DatasetImage {
+                image: path.clone(),
+                label: None,
+                mask: None,
+                boxes: 0,
+                polygons: 0,
+            },
+        };
+        let first = render(
+            &sample,
+            PipelineParams::default(),
+            None,
+            false,
+            None,
+        )
+        .expect("первый рендер");
+        // Если кэш не используется, второй рендер упадёт на открытии файла.
+        std::fs::remove_file(&path).expect("удаление временного кадра");
+        let second = render(
+            &sample,
+            PipelineParams::default(),
+            None,
+            true,
+            Some(&first.source),
+        )
+        .expect("рендер из кэша");
+        assert_eq!(second.source.path, path);
+        assert_eq!(second.source.base.dimensions(), (8, 6));
     }
 
     #[test]

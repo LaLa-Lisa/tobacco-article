@@ -116,6 +116,8 @@ pub struct PipelineState {
     pub stages: Option<StageSet>,
     pub stage_loading: bool,
     pub stage_error: Option<String>,
+    /// Во время перетаскивания ползунка запросы схлопываются в один последний.
+    pub stage_pending: bool,
     /// Поколение отрисовки: ответы старых запросов отбрасываются.
     pub generation: u64,
     /// Выбранная модель детектора табака.
@@ -147,6 +149,7 @@ impl Default for PipelineState {
             stages: None,
             stage_loading: false,
             stage_error: None,
+            stage_pending: false,
             generation: 0,
             detector_model: None,
             detector_menu_open: false,
@@ -249,16 +252,29 @@ impl VisualApp {
     fn start_poller(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                gpui::Timer::after(Duration::from_millis(120)).await;
-                let alive = this
-                    .update(cx, |this, cx| this.poll(cx))
-                    .is_ok();
+                // На «Пайплайне» перетаскивание ползунка пересчитывает кадр за
+                // десятки миллисекунд, поэтому опрос там чаще. Остальные
+                // страницы не платят за это лишними пробуждениями.
+                let interval = match this.update(cx, |this, _| this.poll_interval()) {
+                    Ok(interval) => interval,
+                    Err(_) => break,
+                };
+                gpui::Timer::after(interval).await;
+                let alive = this.update(cx, |this, cx| this.poll(cx)).is_ok();
                 if !alive {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    fn poll_interval(&self) -> Duration {
+        if self.page == Page::Pipeline {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(120)
+        }
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -361,8 +377,14 @@ impl VisualApp {
                         self.clear_pipeline_stages(cx);
                         self.pipeline.stage_error = None;
                         self.pipeline.stages = Some(stages);
+                        if std::mem::take(&mut self.pipeline.stage_pending) {
+                            // Пока считался предыдущий вариант, ползунок ушёл
+                            // дальше: сразу считаем последние значения.
+                            self.request_pipeline_stages(cx);
+                        }
                     }
                     Err(message) => {
+                        self.pipeline.stage_pending = false;
                         self.clear_pipeline_stages(cx);
                         self.pipeline.stage_error = Some(message);
                     }
@@ -1331,6 +1353,7 @@ impl VisualApp {
     pub fn load_pipeline_samples(&mut self, cx: &mut Context<Self>) {
         self.clear_pipeline_stages(cx);
         self.reset_pipeline_detections();
+        self.pipeline.stage_pending = false;
         self.pipeline.stage_error = None;
         self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
         let generation = self.pipeline.generation;
@@ -1601,7 +1624,7 @@ impl VisualApp {
 
     /// Пересчитывает панели этапов в фоне; старые ответы отбрасываются.
     pub fn request_pipeline_stages(&mut self, cx: &mut Context<Self>) {
-        let (sample, params, detections, mask_only) = {
+        let (sample, params, detections, mask_only, source) = {
             let PipelineLoad::Ready(samples) = &self.pipeline.load else {
                 return;
             };
@@ -1613,23 +1636,50 @@ impl VisualApp {
             let Some(sample) = samples.sample(index) else {
                 return;
             };
+            // Кадр уже декодирован и переведён в HSV: ползунки не читают файл заново.
+            let source = self
+                .pipeline
+                .stages
+                .as_ref()
+                .filter(|set| set.source.path == sample.item.image)
+                .map(|set| set.source.clone());
             (
                 sample,
                 self.pipeline.params.sanitized(),
                 self.pipeline.detections.clone(),
                 self.pipeline.hsv_mask_only,
+                source,
             )
         };
         self.pipeline.generation = self.pipeline.generation.wrapping_add(1);
         let generation = self.pipeline.generation;
         self.pipeline.stage_loading = true;
+        self.pipeline.stage_pending = false;
         self.pipeline.stage_error = None;
         let sender = self.sender.clone();
         std::thread::spawn(move || {
-            let result = pipeline::render(&sample, params, detections.as_ref(), mask_only);
+            let result = pipeline::render(
+                &sample,
+                params,
+                detections.as_ref(),
+                mask_only,
+                source.as_ref(),
+            );
             let _ = sender.send(AppEvent::PipelineStages { generation, result });
         });
         cx.notify();
+    }
+
+    /// Обновляет картинки без ожидания отпускания ползунка. Пока один
+    /// пересчёт выполняется, остальные движения только запоминаются: так
+    /// перетаскивание не создаёт очередь фоновых потоков.
+    fn request_pipeline_restage(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.pipeline.stage_loading {
+            self.pipeline.stage_pending = true;
+            return;
+        }
+        self.request_pipeline_stages(cx);
     }
 
     /// Освобождает текстуры прошлого набора панелей.
@@ -1689,19 +1739,35 @@ impl VisualApp {
     }
 
     pub fn set_pipeline_confidence(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        self.pipeline.params.conf = fraction.clamp(0.01, 0.99);
-        cx.notify();
+        // Порог показывается с двумя знаками: более мелкие движения не меняют
+        // ни подпись, ни набор рамок, поэтому не запускают новый пересчёт.
+        let next = (fraction.clamp(0.01, 0.99) * 100.0).round() / 100.0;
+        if (next - self.pipeline.params.conf).abs() < 1e-4 {
+            cx.notify();
+            return;
+        }
+        self.pipeline.params.conf = next;
+        self.request_pipeline_restage(cx);
     }
 
     pub fn set_pipeline_padding(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        self.pipeline.params.padding = (fraction.clamp(0.0, 1.0) * 64.0).round() as u32;
-        cx.notify();
+        let next = (fraction.clamp(0.0, 1.0) * 64.0).round() as u32;
+        if next == self.pipeline.params.padding {
+            cx.notify();
+            return;
+        }
+        self.pipeline.params.padding = next;
+        self.request_pipeline_restage(cx);
     }
 
     pub fn set_pipeline_min_area(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        self.pipeline.params.min_area =
-            (fraction.clamp(0.0, 1.0) * 1000.0).round() as u32;
-        cx.notify();
+        let next = (fraction.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        if next == self.pipeline.params.min_area {
+            cx.notify();
+            return;
+        }
+        self.pipeline.params.min_area = next;
+        self.request_pipeline_restage(cx);
     }
 
     pub fn set_pipeline_hsv_view(&mut self, mask_only: bool, cx: &mut Context<Self>) {
@@ -1709,10 +1775,10 @@ impl VisualApp {
             return;
         }
         self.pipeline.hsv_mask_only = mask_only;
-        self.request_pipeline_stages(cx);
+        self.request_pipeline_restage(cx);
     }
 
-    /// Ползунок меняет только значение: пересчёт идёт на отпускании.
+    /// Ползунок HSV пересчитывает картинки сразу, не дожидаясь отпускания.
     pub fn set_pipeline_hsv(
         &mut self,
         channel: HsvChannel,
@@ -1720,34 +1786,44 @@ impl VisualApp {
         cx: &mut Context<Self>,
     ) {
         let fraction = fraction.clamp(0.0, 1.0);
-        let params = &mut self.pipeline.params;
-        match channel {
-            HsvChannel::HMin => params.h_min = (fraction * 179.0).round() as u8,
-            HsvChannel::HMax => params.h_max = (fraction * 179.0).round() as u8,
-            HsvChannel::SMin => params.s_min = (fraction * 255.0).round() as u8,
-            HsvChannel::VMin => params.v_min = (fraction * 255.0).round() as u8,
-        }
-        if params.h_min > params.h_max {
+        let changed = {
+            let params = &mut self.pipeline.params;
+            let before = (params.h_min, params.h_max, params.s_min, params.v_min);
             match channel {
-                HsvChannel::HMin => params.h_max = params.h_min,
-                HsvChannel::HMax => params.h_min = params.h_max,
-                _ => {}
+                HsvChannel::HMin => params.h_min = (fraction * 179.0).round() as u8,
+                HsvChannel::HMax => params.h_max = (fraction * 179.0).round() as u8,
+                HsvChannel::SMin => params.s_min = (fraction * 255.0).round() as u8,
+                HsvChannel::VMin => params.v_min = (fraction * 255.0).round() as u8,
             }
+            if params.h_min > params.h_max {
+                match channel {
+                    HsvChannel::HMin => params.h_max = params.h_min,
+                    HsvChannel::HMax => params.h_min = params.h_max,
+                    _ => {}
+                }
+            }
+            before != (params.h_min, params.h_max, params.s_min, params.v_min)
+        };
+        if changed {
+            self.request_pipeline_restage(cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
-    /// Сохраняет параметры, пересчитывает этапы и запоминает выбор.
+    /// Сохраняет параметры и запоминает выбор. Картинки уже пересчитаны
+    /// сеттерами ползунков; отдельный запуск здесь только дублировал бы работу.
     pub fn commit_pipeline(&mut self, cx: &mut Context<Self>) {
         self.pipeline.params = self.pipeline.params.sanitized();
         self.settings.pipeline = self.pipeline.params;
         self.save_settings();
-        self.request_pipeline_stages(cx);
+        cx.notify();
     }
 
     pub fn toggle_pipeline_contours(&mut self, cx: &mut Context<Self>) {
         self.pipeline.params.filter_contours = !self.pipeline.params.filter_contours;
         self.commit_pipeline(cx);
+        self.request_pipeline_restage(cx);
     }
 
     // --- действия интерфейса ---

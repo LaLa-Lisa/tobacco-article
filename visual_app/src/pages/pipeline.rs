@@ -631,7 +631,7 @@ fn weeds_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     block
 }
 
-/// Ползунок этапа: значение меняется при движении, пересчёт — на отпускании.
+/// Ползунок этапа: и значение, и картинки обновляются прямо при движении.
 fn param_slider(
     id: &'static str,
     label: &'static str,
