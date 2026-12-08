@@ -6,6 +6,7 @@
 //! локально; это позволяет двигать пороги без повторного запуска модели.
 //! Формулы метрик повторяют `manual_notebooks/scripts/weed_masks.py`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,10 +31,15 @@ pub const DEFAULT_CONF: f32 = 0.25;
 const PROTECTION_RGBA: [u8; 3] = [248, 113, 113];
 const VEGETATION_RGBA: [u8; 3] = [74, 222, 128];
 const WEEDS_RGBA: [u8; 3] = [56, 189, 248];
-const BOX_RGBA: [u8; 3] = [255, 214, 48];
+pub const BOX_RGBA: [u8; 3] = [255, 214, 48];
+pub const GT_BOX_RGBA: [u8; 3] = [192, 132, 252];
+pub const DIFF_TP_RGBA: [u8; 3] = [74, 222, 128];
+pub const DIFF_FP_RGBA: [u8; 3] = [248, 113, 113];
+pub const DIFF_FN_RGBA: [u8; 3] = [96, 165, 250];
 const PROTECTION_ALPHA: f32 = 0.38;
 const VEGETATION_ALPHA: f32 = 0.45;
 const WEEDS_ALPHA: f32 = 0.55;
+const DIFF_ALPHA: f32 = 0.62;
 
 /// Параметры этапов; по умолчанию совпадают с `mask_config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -89,6 +95,17 @@ impl PipelineParams {
     }
 }
 
+/// Что показывать поверх этапов и какие сравнения с датасетом включены.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageOptions {
+    /// Чёрно-белая маска вместо наложения на HSV-этапе.
+    pub hsv_mask_only: bool,
+    /// Добавить к предсказанным рамкам эталонные рамки датасета.
+    pub compare_detection: bool,
+    /// Показать разницу предсказанной маски сорняков с эталонной.
+    pub compare_weeds: bool,
+}
+
 /// Одна детекция модели в координатах исходного кадра.
 #[derive(Clone, Debug)]
 pub struct DetectorBox {
@@ -133,14 +150,19 @@ fn is_tobacco(item: &DetectorBox) -> bool {
     item.class_id == 0 && (item.label.is_empty() || item.label.eq_ignore_ascii_case("tobacco"))
 }
 
-/// Декодированный кадр и его HSV-каналы. Пересчёт ползунка берёт этот кэш,
-/// поэтому цветовое преобразование выполняется один раз на кадр.
+/// Декодированный кадр, его HSV-каналы и эталонная разметка. Пересчёт
+/// ползунка берёт этот кэш, поэтому цветовое преобразование и чтение
+/// label/mask выполняются один раз на кадр.
 #[derive(Clone, Debug)]
 pub struct SourceImage {
     pub path: PathBuf,
     pub base: Arc<RgbaImage>,
     /// HSV каждого пикселя: H 0…179, S и V 0…255.
     pub hsv: Arc<Vec<(u8, u8, u8)>>,
+    /// Рамки табака из label-файла в пикселях предпросмотра.
+    pub gt_boxes: Arc<Vec<(f32, f32, f32, f32)>>,
+    /// Эталонная семантическая маска в пикселях предпросмотра.
+    pub truth: Option<Arc<Vec<u8>>>,
     pub source_width: u32,
     pub source_height: u32,
     /// Ограничение длинной стороны, с которым собран этот кэш.
@@ -169,10 +191,19 @@ impl SourceImage {
             .pixels()
             .map(|pixel| rgb_to_hsv(pixel[0], pixel[1], pixel[2]))
             .collect();
+        let gt_boxes = read_boxes(sample.item.label.as_deref(), width, height);
+        let truth = sample
+            .item
+            .mask
+            .as_deref()
+            .and_then(|path| load_truth(path, width, height))
+            .map(Arc::new);
         Ok(Self {
             path: sample.item.image.clone(),
             base: Arc::new(base),
             hsv: Arc::new(hsv),
+            gt_boxes: Arc::new(gt_boxes),
+            truth,
             source_width,
             source_height,
             max_side,
@@ -232,6 +263,14 @@ pub fn load_samples(path: &Path) -> Result<PipelineSamples, String> {
 #[derive(Clone, Debug, Default)]
 pub struct StageStats {
     pub boxes: usize,
+    /// Сколько рамок табака размечено в датасете для этого кадра.
+    pub gt_boxes: usize,
+    /// Сколько рамок модели совпало с эталоном при IoU ≥ 0.5.
+    pub matched_boxes: usize,
+    /// Рамки модели без пары в датасете.
+    pub extra_boxes: usize,
+    /// Эталонные рамки, которые модель не нашла.
+    pub missed_boxes: usize,
     pub vegetation: f32,
     pub weeds: f32,
     pub gt_crop: Option<f32>,
@@ -257,6 +296,8 @@ pub struct StageSet {
     pub width: u32,
     pub height: u32,
     pub stats: StageStats,
+    /// Есть ли у кадра эталонная семантическая маска.
+    pub truth_mask: bool,
     /// Исходный кадр и HSV: повторные пересчёты ползунков не перечитывают файл.
     pub source: SourceImage,
 }
@@ -278,12 +319,13 @@ impl StageSet {
 ///
 /// `detections` — ответ выбранной модели для этого кадра. Если он ещё не
 /// пришёл, кадр и HSV-панели всё равно считаются, а защита и маска сорняков
-/// остаются пустыми. `mask_only` переключает HSV-панель на чёрно-белую маску.
+/// остаются пустыми. `options` включает чёрно-белую HSV-маску и сравнение
+/// двух панелей с эталонной разметкой датасета.
 pub fn render(
     sample: &PipelineSample,
     params: PipelineParams,
     detections: Option<&DetectorOutput>,
-    mask_only: bool,
+    options: StageOptions,
     max_side: u32,
     cached: Option<&SourceImage>,
 ) -> Result<StageSet, String> {
@@ -308,6 +350,11 @@ pub fn render(
     let boxes = detections
         .map(|output| detector_boxes(output, width, height, params.conf))
         .unwrap_or_default();
+    // Эталонные рамки нужны и при выключенном сравнении: по их числу
+    // интерфейс подсказывает, есть ли разметка у кадра.
+    let gt_boxes = source.gt_boxes.as_slice();
+    let truth = source.truth.as_deref().map(|value| value.as_slice());
+    let (matched_boxes, extra_boxes, missed_boxes) = match_boxes(&boxes, gt_boxes);
     let mut protection = vec![false; (width * height) as usize];
     for (x0, y0, x1, y1) in &boxes {
         fill_protection(&mut protection, width, height, *x0, *y0, *x1, *y1, padding);
@@ -329,41 +376,51 @@ pub fn render(
     } else {
         (0, 0)
     };
-    let truth = sample
-        .item
-        .mask
-        .as_deref()
-        .and_then(|path| load_truth(path, width, height));
-    let stats = stats(
+    let mut stats = stats(
         &boxes,
         &protection,
         &vegetation,
         &weeds,
-        truth.as_deref(),
+        truth,
         kept_components,
         removed_components,
     );
+    stats.gt_boxes = gt_boxes.len();
+    stats.matched_boxes = matched_boxes;
+    stats.extra_boxes = extra_boxes;
+    stats.missed_boxes = missed_boxes;
 
     let frame = dataset::preview_from_rgba(base.clone(), source_width, source_height);
+    let mut detection_canvas = base.clone();
+    draw_boxes_on(&mut detection_canvas, &boxes, BOX_RGBA, 2);
+    if options.compare_detection {
+        // Углы поверх полных рамок модели: совпадающие боксы не перекрывают
+        // эталонную разметку полностью.
+        draw_dashed_boxes_on(&mut detection_canvas, gt_boxes, GT_BOX_RGBA, 2);
+    }
     let detection_panel =
-        dataset::preview_from_rgba(draw_boxes(base, &boxes), source_width, source_height);
+        dataset::preview_from_rgba(detection_canvas, source_width, source_height);
     let protection_panel = dataset::preview_from_rgba(
         overlay(base, &protection, PROTECTION_RGBA, PROTECTION_ALPHA),
         source_width,
         source_height,
     );
-    let vegetation_canvas = if mask_only {
+    let vegetation_canvas = if options.hsv_mask_only {
         binary_mask(&vegetation, width, height)
     } else {
         overlay(base, &vegetation, VEGETATION_RGBA, VEGETATION_ALPHA)
     };
     let vegetation_panel =
         dataset::preview_from_rgba(vegetation_canvas, source_width, source_height);
-    let weeds_panel = dataset::preview_from_rgba(
-        overlay(base, &weeds, WEEDS_RGBA, WEEDS_ALPHA),
-        source_width,
-        source_height,
-    );
+    let weeds_canvas = if options.compare_weeds {
+        match truth {
+            Some(truth) => difference_overlay(base, &weeds, truth),
+            None => overlay(base, &weeds, WEEDS_RGBA, WEEDS_ALPHA),
+        }
+    } else {
+        overlay(base, &weeds, WEEDS_RGBA, WEEDS_ALPHA)
+    };
+    let weeds_panel = dataset::preview_from_rgba(weeds_canvas, source_width, source_height);
 
     Ok(StageSet {
         frame,
@@ -374,6 +431,7 @@ pub fn render(
         width,
         height,
         stats,
+        truth_mask: truth.is_some(),
         source,
     })
 }
@@ -549,6 +607,63 @@ fn load_truth(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(mask.into_raw())
 }
 
+/// Рамки табака из YOLO-разметки датасета в пикселях предпросмотра.
+fn read_boxes(label: Option<&Path>, width: u32, height: u32) -> Vec<(f32, f32, f32, f32)> {
+    let Some(label) = label else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(label) else {
+        return Vec::new();
+    };
+    parse_boxes(&text, width, height)
+}
+
+/// Разбирает нормализованные YOLO-строки: обычные боксы и полигоны.
+fn parse_boxes(text: &str, width: u32, height: u32) -> Vec<(f32, f32, f32, f32)> {
+    let (w, h) = (width as f32, height as f32);
+    let mut boxes = Vec::new();
+    for line in text.lines() {
+        let values: Vec<f32> = line
+            .split_whitespace()
+            .filter_map(|value| value.parse::<f32>().ok())
+            .collect();
+        if values.len() < 5 {
+            continue;
+        }
+        let class = values[0].round() as i64;
+        if class != 0 {
+            continue;
+        }
+        if values.len() == 5 {
+            let (cx, cy, bw, bh) = (values[1], values[2], values[3], values[4]);
+            if bw <= 0.0 || bh <= 0.0 {
+                continue;
+            }
+            boxes.push((
+                (cx - bw / 2.0) * w,
+                (cy - bh / 2.0) * h,
+                (cx + bw / 2.0) * w,
+                (cy + bh / 2.0) * h,
+            ));
+        } else {
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            for pair in values[1..].chunks_exact(2) {
+                min_x = min_x.min(pair[0] * w);
+                min_y = min_y.min(pair[1] * h);
+                max_x = max_x.max(pair[0] * w);
+                max_y = max_y.max(pair[1] * h);
+            }
+            if max_x > min_x && max_y > min_y {
+                boxes.push((min_x, min_y, max_x, max_y));
+            }
+        }
+    }
+    boxes
+}
+
 fn stats(
     boxes: &[(f32, f32, f32, f32)],
     protection: &[bool],
@@ -629,8 +744,13 @@ fn ratio(numerator: u64, denominator: u64) -> Option<f32> {
     }
 }
 
-fn draw_boxes(base: &RgbaImage, boxes: &[(f32, f32, f32, f32)]) -> RgbaImage {
-    let mut canvas = base.clone();
+fn draw_boxes_on(
+    canvas: &mut RgbaImage,
+    boxes: &[(f32, f32, f32, f32)],
+    color: [u8; 3],
+    thickness: u32,
+) {
+    let color = Rgba([color[0], color[1], color[2], 255]);
     for (x0, y0, x1, y1) in boxes {
         let left = x0.min(*x1).floor().max(0.0) as u32;
         let top = y0.min(*y1).floor().max(0.0) as u32;
@@ -639,19 +759,144 @@ fn draw_boxes(base: &RgbaImage, boxes: &[(f32, f32, f32, f32)]) -> RgbaImage {
         if right <= left || bottom <= top {
             continue;
         }
-        let color = Rgba([BOX_RGBA[0], BOX_RGBA[1], BOX_RGBA[2], 255]);
-        for thickness in 0..2u32 {
+        for offset in 0..thickness {
             for x in left..right {
-                put(&mut canvas, x, top + thickness, color);
-                put(&mut canvas, x, bottom.saturating_sub(1 + thickness), color);
+                put(canvas, x, top + offset, color);
+                put(canvas, x, bottom.saturating_sub(1 + offset), color);
             }
             for y in top..bottom {
-                put(&mut canvas, left + thickness, y, color);
-                put(&mut canvas, right.saturating_sub(1 + thickness), y, color);
+                put(canvas, left + offset, y, color);
+                put(canvas, right.saturating_sub(1 + offset), y, color);
             }
         }
     }
+}
+
+/// Штриховая эталонная рамка: даже при почти полном совпадении с рамкой
+/// модели видно, что это отдельная разметка, а не украшение предсказания.
+fn draw_dashed_boxes_on(
+    canvas: &mut RgbaImage,
+    boxes: &[(f32, f32, f32, f32)],
+    color: [u8; 3],
+    thickness: u32,
+) {
+    let color = Rgba([color[0], color[1], color[2], 255]);
+    let dash = (canvas.width() / 70).clamp(5, 12);
+    let gap = (dash / 2).max(3);
+    for (x0, y0, x1, y1) in boxes {
+        let left = x0.min(*x1).floor().max(0.0) as u32;
+        let top = y0.min(*y1).floor().max(0.0) as u32;
+        let right = (x0.max(*x1).ceil() as u32).min(canvas.width());
+        let bottom = (y0.max(*y1).ceil() as u32).min(canvas.height());
+        if right <= left || bottom <= top {
+            continue;
+        }
+        for offset in 0..thickness {
+            let mut x = left;
+            while x < right {
+                for px in x..(x + dash).min(right) {
+                    put(canvas, px, top + offset, color);
+                    put(canvas, px, bottom.saturating_sub(1 + offset), color);
+                }
+                x += dash + gap;
+            }
+            let mut y = top;
+            while y < bottom {
+                for py in y..(y + dash).min(bottom) {
+                    put(canvas, left + offset, py, color);
+                    put(canvas, right.saturating_sub(1 + offset), py, color);
+                }
+                y += dash + gap;
+            }
+        }
+    }
+}
+
+/// Пересечение рамок по площади (IoU).
+fn box_iou(left: (f32, f32, f32, f32), right: (f32, f32, f32, f32)) -> f32 {
+    let (lx0, ly0, lx1, ly1) = left;
+    let (rx0, ry0, rx1, ry1) = right;
+    let lx0 = lx0.min(lx1);
+    let ly0 = ly0.min(ly1);
+    let lx1 = lx0.max(lx1);
+    let ly1 = ly0.max(ly1);
+    let rx0 = rx0.min(rx1);
+    let ry0 = ry0.min(ry1);
+    let rx1 = rx0.max(rx1);
+    let ry1 = ry0.max(ry1);
+    let width = (lx1.min(rx1) - lx0.max(rx0)).max(0.0);
+    let height = (ly1.min(ry1) - ly0.max(ry0)).max(0.0);
+    let intersection = width * height;
+    let left_area = (lx1 - lx0).max(0.0) * (ly1 - ly0).max(0.0);
+    let right_area = (rx1 - rx0).max(0.0) * (ry1 - ry0).max(0.0);
+    let union = left_area + right_area - intersection;
+    if union <= 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+/// Жадное сопоставление рамок модели с эталоном при IoU ≥ 0.5.
+fn match_boxes(
+    predicted: &[(f32, f32, f32, f32)],
+    truth: &[(f32, f32, f32, f32)],
+) -> (usize, usize, usize) {
+    let mut used = vec![false; truth.len()];
+    let mut matched = 0;
+    for box_ in predicted {
+        let mut best_index = None;
+        let mut best_iou = 0.5;
+        for (index, gt) in truth.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            let iou = box_iou(*box_, *gt);
+            if iou >= best_iou {
+                best_iou = iou;
+                best_index = Some(index);
+            }
+        }
+        if let Some(index) = best_index {
+            used[index] = true;
+            matched += 1;
+        }
+    }
+    (
+        matched,
+        predicted.len().saturating_sub(matched),
+        truth.len().saturating_sub(matched),
+    )
+}
+
+/// Разница предсказанной и эталонной масок сорняков: зелёный — совпало,
+/// красный — лишнее, синий — пропущено.
+fn difference_overlay(base: &RgbaImage, weeds: &[bool], truth: &[u8]) -> RgbaImage {
+    let mut canvas = base.clone();
+    let keep = 1.0 - DIFF_ALPHA;
+    let data: &mut [u8] = canvas.as_mut();
+    for (index, pixel) in data.chunks_exact_mut(4).enumerate() {
+        let predicted = weeds.get(index).copied().unwrap_or(false);
+        let truth_weed = truth.get(index).copied().unwrap_or(0) == CLASS_WEED;
+        let Some(color) = difference_color(predicted, truth_weed) else {
+            continue;
+        };
+        for channel in 0..3 {
+            pixel[channel] = (keep * pixel[channel] as f32 + DIFF_ALPHA * color[channel] as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
     canvas
+}
+
+fn difference_color(predicted: bool, truth_weed: bool) -> Option<[u8; 3]> {
+    match (predicted, truth_weed) {
+        (true, true) => Some(DIFF_TP_RGBA),
+        (true, false) => Some(DIFF_FP_RGBA),
+        (false, true) => Some(DIFF_FN_RGBA),
+        (false, false) => None,
+    }
 }
 
 fn overlay(base: &RgbaImage, mask: &[bool], color: [u8; 3], alpha: f32) -> RgbaImage {
@@ -812,13 +1057,25 @@ mod tests {
             "visual_app_pipeline_source_{}.png",
             std::process::id()
         ));
+        let label_path = std::env::temp_dir().join(format!(
+            "visual_app_pipeline_source_{}.txt",
+            std::process::id()
+        ));
+        let mask_path = std::env::temp_dir().join(format!(
+            "visual_app_pipeline_source_{}_mask.png",
+            std::process::id()
+        ));
         let canvas = RgbaImage::from_pixel(8, 6, Rgba([40, 160, 60, 255]));
         canvas.save(&path).expect("временный кадр");
+        std::fs::write(&label_path, "0 0.50 0.50 0.50 0.50\n").expect("временный label");
+        RgbaImage::from_pixel(8, 6, Rgba([2, 2, 2, 255]))
+            .save(&mask_path)
+            .expect("временная маска");
         let sample = PipelineSample {
             item: DatasetImage {
                 image: path.clone(),
-                label: None,
-                mask: None,
+                label: Some(label_path.clone()),
+                mask: Some(mask_path.clone()),
                 boxes: 0,
                 polygons: 0,
             },
@@ -827,24 +1084,35 @@ mod tests {
             &sample,
             PipelineParams::default(),
             None,
-            false,
+            StageOptions::default(),
             STAGE_MAX_SIDE,
             None,
         )
         .expect("первый рендер");
+        assert_eq!(first.stats.gt_boxes, 1);
+        assert!(first.truth_mask);
+
         // Если кэш не используется, второй рендер упадёт на открытии файла.
-        std::fs::remove_file(&path).expect("удаление временного кадра");
+        for file in [&path, &label_path, &mask_path] {
+            std::fs::remove_file(file).expect("удаление временного файла");
+        }
         let second = render(
             &sample,
             PipelineParams::default(),
             None,
-            true,
+            StageOptions {
+                hsv_mask_only: true,
+                compare_detection: true,
+                compare_weeds: true,
+            },
             STAGE_MAX_SIDE,
             Some(&first.source),
         )
         .expect("рендер из кэша");
         assert_eq!(second.source.path, path);
         assert_eq!(second.source.base.dimensions(), (8, 6));
+        assert_eq!(second.stats.gt_boxes, 1);
+        assert!(second.truth_mask);
     }
 
     #[test]
@@ -868,7 +1136,7 @@ mod tests {
             &sample,
             PipelineParams::default(),
             None,
-            false,
+            StageOptions::default(),
             STAGE_MAX_SIDE,
             None,
         )
@@ -880,7 +1148,7 @@ mod tests {
             &sample,
             PipelineParams::default(),
             None,
-            false,
+            StageOptions::default(),
             FOCUS_MAX_SIDE,
             Some(&row.source),
         )
@@ -888,6 +1156,47 @@ mod tests {
         assert_eq!(focused.source.max_side, FOCUS_MAX_SIDE);
         assert_eq!(focused.source.base.dimensions(), (900, 450));
         std::fs::remove_file(&path).expect("удаление временного кадра");
+    }
+
+    #[test]
+    fn comparison_is_disabled_by_default() {
+        let options = StageOptions::default();
+        assert!(!options.compare_detection);
+        assert!(!options.compare_weeds);
+        assert!(!options.hsv_mask_only);
+    }
+
+    #[test]
+    fn reference_boxes_are_parsed_from_yolo_labels() {
+        let text = "0 0.50 0.50 0.20 0.40\n1 0.10 0.10 0.20 0.20\n";
+        let boxes = parse_boxes(text, 100, 200);
+        assert_eq!(boxes.len(), 1);
+        let (x0, y0, x1, y1) = boxes[0];
+        assert!((x0 - 40.0).abs() < 1e-4);
+        assert!((y0 - 60.0).abs() < 1e-4);
+        assert!((x1 - 60.0).abs() < 1e-4);
+        assert!((y1 - 140.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn boxes_are_matched_by_iou() {
+        let a = (0.0, 0.0, 10.0, 10.0);
+        let b = (0.0, 0.0, 10.0, 10.0);
+        let c = (20.0, 20.0, 30.0, 30.0);
+        assert!((box_iou(a, b) - 1.0).abs() < 1e-6);
+        assert_eq!(box_iou(a, c), 0.0);
+        assert_eq!(match_boxes(&[a], &[b]), (1, 0, 0));
+        assert_eq!(match_boxes(&[a], &[]), (0, 1, 0));
+        assert_eq!(match_boxes(&[], &[b]), (0, 0, 1));
+        assert_eq!(match_boxes(&[a, c], &[b]), (1, 1, 0));
+    }
+
+    #[test]
+    fn difference_colors_mark_tp_fp_and_fn() {
+        assert_eq!(difference_color(true, true), Some(DIFF_TP_RGBA));
+        assert_eq!(difference_color(true, false), Some(DIFF_FP_RGBA));
+        assert_eq!(difference_color(false, true), Some(DIFF_FN_RGBA));
+        assert_eq!(difference_color(false, false), None);
     }
 
     #[test]

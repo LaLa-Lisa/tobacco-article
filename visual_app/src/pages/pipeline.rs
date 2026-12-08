@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::app::{HsvChannel, PipelineLoad, VisualApp};
 use crate::pages::scroll_area;
-use crate::pipeline::PipelineSamples;
+use crate::pipeline::{self, PipelineSamples};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
@@ -622,15 +622,57 @@ fn frame_controls(
 
 fn detector_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
     let params = app.pipeline.params.sanitized();
-    let mut block = div().flex().flex_col().gap_2().child(param_slider(
-        "pipeline-conf",
-        "Порог τ",
-        format!("{:.2}", params.conf),
-        params.conf,
-        theme::warn(),
-        |this, fraction, cx| this.set_pipeline_confidence(fraction, cx),
-        cx,
-    ));
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(param_slider(
+            "pipeline-conf",
+            "Порог τ",
+            format!("{:.2}", params.conf),
+            params.conf,
+            theme::warn(),
+            |this, fraction, cx| this.set_pipeline_confidence(fraction, cx),
+            cx,
+        ))
+        .child(toggle_chip(
+            "С датасетом",
+            app.pipeline.compare_detection,
+            "pipeline-compare-detection",
+            cx.listener(|this, _, _, cx| this.toggle_pipeline_compare_detection(cx)),
+        ));
+
+    if app.pipeline.compare_detection {
+        block = block.child(comparison_legend(&[
+            (rgba(pipeline::BOX_RGBA), "модель"),
+            (rgba(pipeline::GT_BOX_RGBA), "датасет"),
+        ]));
+        if let Some(stages) = app.pipeline.stages.as_ref() {
+            if stages.stats.gt_boxes == 0 {
+                block = block.child(widgets::faint("в датасете нет рамок табака"));
+            } else {
+                block = block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(widgets::faint(format!(
+                            "совпало {}",
+                            stages.stats.matched_boxes
+                        )).text_color(theme::ok()))
+                        .child(widgets::faint(format!(
+                            "лишних {}",
+                            stages.stats.extra_boxes
+                        )).text_color(theme::bad()))
+                        .child(widgets::faint(format!(
+                            "пропущено {}",
+                            stages.stats.missed_boxes
+                        )).text_color(theme::blue())),
+                );
+            }
+        }
+    }
 
     if let Some(detections) = app.pipeline.detections.as_ref() {
         let mut details = vec![
@@ -798,7 +840,42 @@ fn weeds_controls(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             params.filter_contours,
             "pipeline-contours",
             cx.listener(|this, _, _, cx| this.toggle_pipeline_contours(cx)),
+        ))
+        .child(toggle_chip(
+            "С датасетом",
+            app.pipeline.compare_weeds,
+            "pipeline-compare-weeds",
+            cx.listener(|this, _, _, cx| this.toggle_pipeline_compare_weeds(cx)),
         ));
+    if app.pipeline.compare_weeds {
+        match app.pipeline.stages.as_ref() {
+            Some(stages) if stages.truth_mask => {
+                block = block.child(comparison_legend(&[
+                    (theme::ok(), "верно"),
+                    (theme::bad(), "лишнее"),
+                    (theme::blue(), "пропущено"),
+                ]));
+                if let (Some(iou), Some(precision), Some(recall)) = (
+                    stages.stats.weed_iou,
+                    stages.stats.weed_precision,
+                    stages.stats.weed_recall,
+                ) {
+                    block = block.child(
+                        widgets::faint(format!(
+                            "IoU {iou:.2} · P {precision:.2} · R {recall:.2}"
+                        ))
+                        .truncate(),
+                    );
+                }
+            }
+            Some(_) => {
+                block = block.child(widgets::faint("у кадра нет эталонной маски"));
+            }
+            None => {
+                block = block.child(widgets::faint("считаю эталон…"));
+            }
+        }
+    }
     if app.pipeline.detections.is_some() {
         if let Some(stages) = app.pipeline.stages.as_ref() {
             block = block.child(widgets::faint(format!(
@@ -898,6 +975,27 @@ fn toggle_chip(
                 })
                 .child(label),
         )
+}
+
+fn rgba(color: [u8; 3]) -> Rgba {
+    gpui::rgb(((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32)
+}
+
+fn comparison_legend(items: &[(Rgba, &'static str)]) -> Div {
+    let mut row = div().flex().items_center().gap_2().flex_wrap();
+    for (color, label) in items {
+        // Точка и подпись переносятся вместе, а не отдельными элементами.
+        row = row.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(widgets::dot(*color))
+                .child(widgets::faint(*label)),
+        );
+    }
+    row
 }
 
 fn centered_card(message: &'static str) -> Div {

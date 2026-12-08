@@ -138,6 +138,10 @@ pub struct PipelineState {
     pub detection_cache: HashMap<(String, String), DetectorOutput>,
     /// Показывать чёрно-белую HSV-маску вместо наложения на кадр.
     pub hsv_mask_only: bool,
+    /// Сравнивать предсказанные рамки с рамками датасета.
+    pub compare_detection: bool,
+    /// Сравнивать итоговую маску сорняков с эталонной семантической маской.
+    pub compare_weeds: bool,
     /// Развёрнутая панель этапа; `None` — обычный ряд из пяти карточек.
     pub focus: Option<usize>,
 }
@@ -165,6 +169,8 @@ impl Default for PipelineState {
             detection_child: None,
             detection_cache: HashMap::new(),
             hsv_mask_only: false,
+            compare_detection: false,
+            compare_weeds: false,
             focus: None,
         }
     }
@@ -1632,7 +1638,12 @@ impl VisualApp {
         } else {
             pipeline::STAGE_MAX_SIDE
         };
-        let (sample, params, detections, mask_only, source) = {
+        let options = pipeline::StageOptions {
+            hsv_mask_only: self.pipeline.hsv_mask_only,
+            compare_detection: self.pipeline.compare_detection,
+            compare_weeds: self.pipeline.compare_weeds,
+        };
+        let (sample, params, detections, source) = {
             let PipelineLoad::Ready(samples) = &self.pipeline.load else {
                 return;
             };
@@ -1655,7 +1666,6 @@ impl VisualApp {
                 sample,
                 self.pipeline.params.sanitized(),
                 self.pipeline.detections.clone(),
-                self.pipeline.hsv_mask_only,
                 source,
             )
         };
@@ -1670,7 +1680,7 @@ impl VisualApp {
                 &sample,
                 params,
                 detections.as_ref(),
-                mask_only,
+                options,
                 max_side,
                 source.as_ref(),
             );
@@ -1813,6 +1823,16 @@ impl VisualApp {
             return;
         }
         self.pipeline.params.min_area = next;
+        self.request_pipeline_restage(cx);
+    }
+
+    pub fn toggle_pipeline_compare_detection(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.compare_detection = !self.pipeline.compare_detection;
+        self.request_pipeline_restage(cx);
+    }
+
+    pub fn toggle_pipeline_compare_weeds(&mut self, cx: &mut Context<Self>) {
+        self.pipeline.compare_weeds = !self.pipeline.compare_weeds;
         self.request_pipeline_restage(cx);
     }
 
