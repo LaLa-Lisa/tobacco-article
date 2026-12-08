@@ -16,7 +16,7 @@ use crate::dataset::{
     self, Browser, DatasetData, DatasetImage, GALLERY_COLUMNS, LoadState, PreviewImage, PreviewKey,
     PreviewOptions, PreviewSlot, PREVIEW_MAX_SIDE,
 };
-use crate::figures::{self, ChartsData};
+use crate::figures::{self, ChartsData, FpsSort, FpsSortColumn};
 use crate::pages::{
     charts_page, dataset_page, fps_page, model_detail_page, models_page, pipeline_page,
     training_page,
@@ -84,7 +84,6 @@ pub enum FigureExport {
     Failed(String),
 }
 
-#[derive(Default)]
 pub struct ChartsState {
     pub load: ChartsLoad,
     /// Ключи карточек, где вместо графика показан LaTeX-код.
@@ -93,6 +92,21 @@ pub struct ChartsState {
     pub copied: Option<(String, Instant)>,
     pub figures: HashMap<String, FigureExport>,
     pub generation: u64,
+    /// Сортировка таблицы FPS; переживает кнопку «Обновить».
+    pub fps_sort: FpsSort,
+}
+
+impl Default for ChartsState {
+    fn default() -> Self {
+        Self {
+            load: ChartsLoad::default(),
+            open_latex: BTreeSet::new(),
+            copied: None,
+            figures: HashMap::new(),
+            generation: 0,
+            fps_sort: FpsSort::default(),
+        }
+    }
 }
 
 /// Состояние страницы «Пайплайн»: выборка, параметры этапов и готовые панели.
@@ -1261,6 +1275,13 @@ impl VisualApp {
 
     pub fn is_latex_open(&self, key: &str) -> bool {
         self.charts.open_latex.contains(key)
+    }
+
+    /// Клик по заголовку таблицы FPS: тот же столбец меняет направление,
+    /// новый — начинает с направления по умолчанию для своего типа.
+    pub fn toggle_fps_sort(&mut self, column: FpsSortColumn, cx: &mut Context<Self>) {
+        self.charts.fps_sort = self.charts.fps_sort.toggle(column);
+        cx.notify();
     }
 
     pub fn copy_latex(&mut self, key: &str, text: String, cx: &mut Context<Self>) {

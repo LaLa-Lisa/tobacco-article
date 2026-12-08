@@ -1,92 +1,23 @@
-//! Данные вкладки «Графики»: таблицы и фигуры для статьи.
+//! Данные вкладки «Графики»: таблица FPS и график «скорость — точность».
 //!
-//! Источники — артефакты `experiments/` и сохранённые замеры `fps_results.json`.
-//! Разбор, форматирование и генерация LaTeX вынесены в чистые функции, поэтому
-//! их можно проверить без окна: таблица собирается как booktabs-код, а график —
-//! как pgfplots-блок с теми же числами, что и на экране.
+//! Источники — сохранённые замеры `visual_app/fps_results.json` и манифесты
+//! прогонов `experiments/reproductions/*/manifest.json`. Разбор, сортировка и
+//! генерация LaTeX вынесены в чистые функции, поэтому их можно проверить без
+//! окна: таблица собирается как booktabs-код, а график — как pgfplots-блок с
+//! теми же числами, что и на экране.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-pub const MASK_METRICS_PATH: &str = "experiments/results/mask_metrics.csv";
-pub const MODEL_COMPARISON_PATH: &str = "experiments/results/yolo/model_comparison.csv";
-pub const SPLIT_SUMMARY_PATH: &str = "experiments/splits/summary.json";
 pub const FPS_RESULTS_PATH: &str = "visual_app/fps_results.json";
+pub const REPRODUCTIONS_DIR: &str = "experiments/reproductions";
 
+/// Цвет точек и подписи графика: тот же в LaTeX и PNG.
 const ACCENT: &str = "#8B7CF5";
-const BLUE: &str = "#60A5FA";
-const GREEN: &str = "#4ADE80";
-const AMBER: &str = "#FBBF24";
-
-/// Статистика датасета из `experiments/splits/summary.json`.
-#[derive(Clone, Debug, Default)]
-pub struct DatasetStats {
-    pub dataset: String,
-    pub images: usize,
-    pub boxes: usize,
-    pub groups: usize,
-    pub seed: Option<u64>,
-    pub val_fraction: Option<f64>,
-    pub test_fraction: Option<f64>,
-    /// Выборки в порядке train → val → test → прочие.
-    pub splits: Vec<(String, usize)>,
-}
-
-impl DatasetStats {
-    pub fn total(&self) -> usize {
-        self.splits.iter().map(|(_, count)| count).sum::<usize>().max(self.images)
-    }
-
-    /// Доля выборки от общего числа изображений (0–1).
-    pub fn share(&self, count: usize) -> f64 {
-        let total = self.total();
-        if total == 0 {
-            0.0
-        } else {
-            count as f64 / total as f64
-        }
-    }
-}
-
-/// Строка сравнения детекторов из `experiments/results/yolo/model_comparison.csv`.
-#[derive(Clone, Debug, Default)]
-pub struct DetectorRow {
-    pub model: String,
-    pub map50: Option<f64>,
-    pub map50_95: Option<f64>,
-    pub precision: Option<f64>,
-    pub recall: Option<f64>,
-    pub inference_ms: Option<f64>,
-    pub parameters_m: Option<f64>,
-    pub weights_mb: Option<f64>,
-}
-
-/// Вариант абляции маски из `experiments/results/mask_metrics.csv`.
-#[derive(Clone, Debug, Default)]
-pub struct MaskRow {
-    pub variant: String,
-    pub images: usize,
-    pub iou: Option<f64>,
-    pub precision: Option<f64>,
-    pub recall: Option<f64>,
-    pub dice: Option<f64>,
-}
-
-impl MaskRow {
-    /// Вариант с метриками: пустая строка в CSV означает «не оценено».
-    pub fn evaluated(&self) -> bool {
-        self.iou.is_some()
-            || self.precision.is_some()
-            || self.recall.is_some()
-            || self.dice.is_some()
-    }
-
-    pub fn status(&self) -> &'static str {
-        if self.evaluated() { "evaluated" } else { "not evaluated" }
-    }
-}
 
 /// Последний замер FPS модели из `visual_app/fps_results.json`.
 #[derive(Clone, Debug, Default)]
@@ -100,13 +31,22 @@ pub struct FpsRow {
     pub measured_at: String,
 }
 
+/// Точность модели из последнего завершённого прогона в `experiments/reproductions`.
+#[derive(Clone, Debug, Default)]
+pub struct AccuracyRow {
+    pub model: String,
+    /// Подпись выбранной метрики: «mAP50-95», «mAP50», «mIoU».
+    pub label: String,
+    pub value: f64,
+    /// Каталог прогона, из которого взято число.
+    pub run: String,
+}
+
 /// Всё, что страница «Графики» читает с диска.
 #[derive(Clone, Debug, Default)]
 pub struct ChartsData {
-    pub dataset: Option<DatasetStats>,
-    pub detectors: Vec<DetectorRow>,
-    pub masks: Vec<MaskRow>,
     pub fps: Vec<FpsRow>,
+    pub accuracy: Vec<AccuracyRow>,
     /// Чего не хватает и что не удалось разобрать.
     pub warnings: Vec<String>,
 }
@@ -115,64 +55,161 @@ impl ChartsData {
     /// Читает доступные артефакты; отсутствие файла — предупреждение, не ошибка.
     pub fn load(root: &Path) -> Self {
         let mut data = Self::default();
-        match fs::read_to_string(root.join(SPLIT_SUMMARY_PATH)) {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(value) => match parse_dataset(&value) {
-                    Some(stats) => data.dataset = Some(stats),
-                    None => data
-                        .warnings
-                        .push(format!("{SPLIT_SUMMARY_PATH}: нет статистики выборок")),
-                },
-                Err(error) => data
-                    .warnings
-                    .push(format!("{SPLIT_SUMMARY_PATH}: {error}")),
-            },
-            Err(_) => data
-                .warnings
-                .push(format!("не найден {SPLIT_SUMMARY_PATH}")),
-        }
-        match fs::read_to_string(root.join(MODEL_COMPARISON_PATH)) {
-            Ok(raw) => {
-                data.detectors = parse_detectors(&raw);
-                if data.detectors.is_empty() {
-                    data.warnings
-                        .push(format!("{MODEL_COMPARISON_PATH}: нет строк"));
-                }
-            }
-            Err(_) => data
-                .warnings
-                .push(format!("не найден {MODEL_COMPARISON_PATH}")),
-        }
-        match fs::read_to_string(root.join(MASK_METRICS_PATH)) {
-            Ok(raw) => {
-                data.masks = parse_masks(&raw);
-                if data.masks.is_empty() {
-                    data.warnings
-                        .push(format!("{MASK_METRICS_PATH}: нет строк"));
-                } else if !data.masks.iter().any(MaskRow::evaluated) {
-                    data.warnings.push(format!(
-                        "{MASK_METRICS_PATH}: варианты не оценены, числовых метрик нет"
-                    ));
-                }
-            }
-            Err(_) => data
-                .warnings
-                .push(format!("не найден {MASK_METRICS_PATH}")),
-        }
         match fs::read_to_string(root.join(FPS_RESULTS_PATH)) {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(value) => data.fps = parse_fps(&value),
-                Err(error) => data
-                    .warnings
-                    .push(format!("{FPS_RESULTS_PATH}: {error}")),
+                Ok(value) => {
+                    data.fps = parse_fps(&value);
+                    if data.fps.is_empty() {
+                        data.warnings
+                            .push(format!("{FPS_RESULTS_PATH}: нет положительных замеров"));
+                    }
+                }
+                Err(error) => data.warnings.push(format!("{FPS_RESULTS_PATH}: {error}")),
             },
-            Err(_) => data
-                .warnings
-                .push(format!("не найден {FPS_RESULTS_PATH}")),
+            Err(_) => data.warnings.push(format!("не найден {FPS_RESULTS_PATH}")),
+        }
+        data.accuracy = parse_accuracy(&root.join(REPRODUCTIONS_DIR));
+        if data.accuracy.is_empty() {
+            data.warnings.push(format!(
+                "{REPRODUCTIONS_DIR}: нет завершённых прогонов с метрикой"
+            ));
         }
         data
     }
+}
 
+/// Столбцы таблицы FPS в порядке заголовка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FpsSortColumn {
+    Model,
+    Fps,
+    MedianMs,
+    P95Ms,
+    Device,
+    Weights,
+    Measured,
+}
+
+impl FpsSortColumn {
+    const ORDER: [Self; 7] = [
+        Self::Model,
+        Self::Fps,
+        Self::MedianMs,
+        Self::P95Ms,
+        Self::Device,
+        Self::Weights,
+        Self::Measured,
+    ];
+
+    /// Колонка по индексу в заголовке таблицы.
+    pub fn from_index(index: usize) -> Option<Self> {
+        Self::ORDER.get(index).copied()
+    }
+
+    /// Числовые колонки: у FPS сверху быстрые, у задержек — меньшие.
+    pub fn starts_descending(self) -> bool {
+        matches!(self, Self::Fps)
+    }
+
+    /// Название для примечания к LaTeX-таблице.
+    pub fn latex_label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Fps => "FPS",
+            Self::MedianMs => "Median (ms)",
+            Self::P95Ms => "p95 (ms)",
+            Self::Device => "Device",
+            Self::Weights => "Weights",
+            Self::Measured => "Measured",
+        }
+    }
+}
+
+/// Текущая сортировка таблицы FPS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FpsSort {
+    pub column: FpsSortColumn,
+    pub descending: bool,
+}
+
+impl Default for FpsSort {
+    fn default() -> Self {
+        // По умолчанию — самые быстрые модели сверху.
+        Self {
+            column: FpsSortColumn::Fps,
+            descending: true,
+        }
+    }
+}
+
+impl FpsSort {
+    /// Повторный клик по тому же столбцу меняет направление, новый столбец
+    /// начинает с направления по умолчанию для своего типа.
+    pub fn toggle(self, column: FpsSortColumn) -> Self {
+        if self.column == column {
+            Self {
+                column,
+                descending: !self.descending,
+            }
+        } else {
+            Self {
+                column,
+                descending: column.starts_descending(),
+            }
+        }
+    }
+}
+
+/// Сортирует строки таблицы; значения без числа всегда остаются внизу.
+pub fn sorted_fps(rows: &[FpsRow], sort: FpsSort) -> Vec<FpsRow> {
+    let mut sorted = rows.to_vec();
+    sorted.sort_by(|left, right| {
+        let primary = match sort.column {
+            FpsSortColumn::Model => text_order(&left.model, &right.model, sort.descending),
+            FpsSortColumn::Fps => number_order(left.fps, right.fps, sort.descending),
+            FpsSortColumn::MedianMs => {
+                number_order(left.median_ms, right.median_ms, sort.descending)
+            }
+            FpsSortColumn::P95Ms => number_order(left.p95_ms, right.p95_ms, sort.descending),
+            FpsSortColumn::Device => text_order(&left.device, &right.device, sort.descending),
+            FpsSortColumn::Weights => text_order(
+                &weights_label(&left.weights_kind),
+                &weights_label(&right.weights_kind),
+                sort.descending,
+            ),
+            FpsSortColumn::Measured => {
+                text_order(&left.measured_at, &right.measured_at, sort.descending)
+            }
+        };
+        // При равенстве порядок предсказуем: по имени модели.
+        primary.then_with(|| text_order(&left.model, &right.model, false))
+    });
+    sorted
+}
+
+fn text_order(left: &str, right: &str, descending: bool) -> Ordering {
+    let ordering = left.to_lowercase().cmp(&right.to_lowercase());
+    if descending {
+        ordering.reverse()
+    } else {
+        ordering
+    }
+}
+
+fn number_order(left: Option<f64>, right: Option<f64>, descending: bool) -> Ordering {
+    match (finite(left), finite(right)) {
+        (Some(left), Some(right)) => {
+            let ordering = left.total_cmp(&right);
+            if descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 /// Заголовки и строки таблицы; значения строк экранируются при генерации.
@@ -238,20 +275,7 @@ impl LatexTable {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FigureKind {
-    Bar,
-    GroupedBar,
-    Scatter,
-}
-
-#[derive(Clone, Debug)]
-pub struct FigureSeries {
-    pub label: String,
-    pub values: Vec<Option<f64>>,
-    pub color: String,
-}
-
+/// Точка графика: две величины и подпись (например, модель).
 #[derive(Clone, Debug)]
 pub struct FigurePoint {
     pub x: f64,
@@ -265,13 +289,11 @@ pub struct Figure {
     pub key: &'static str,
     pub file: &'static str,
     pub title: String,
-    pub kind: FigureKind,
     pub x_label: String,
     pub y_label: String,
-    /// Сколько знаков показывать на осях и в подписях.
-    pub decimals: usize,
-    pub categories: Vec<String>,
-    pub series: Vec<FigureSeries>,
+    /// Знаков после запятой на осях: у FPS и точности разная точность.
+    pub x_decimals: usize,
+    pub y_decimals: usize,
     pub points: Vec<FigurePoint>,
     pub y_range: Option<(f64, f64)>,
     pub caption: String,
@@ -279,28 +301,13 @@ pub struct Figure {
 }
 
 impl Figure {
-    /// Есть ли хотя бы одно конечное значение.
+    /// Есть ли хотя бы одна точка.
     pub fn has_data(&self) -> bool {
-        self.series
-            .iter()
-            .any(|series| series.values.iter().any(|value| value.is_some()))
-            || !self.points.is_empty()
+        !self.points.is_empty()
     }
 
     /// JSON-запрос для `bridge/main.py figure`; `output` — полный путь к PNG.
     pub fn spec(&self, output: &str) -> Value {
-        let categories = self.categories.clone();
-        let series: Vec<Value> = self
-            .series
-            .iter()
-            .map(|series| {
-                serde_json::json!({
-                    "label": series.label,
-                    "values": series.values,
-                    "color": series.color,
-                })
-            })
-            .collect();
         let points: Vec<Value> = self
             .points
             .iter()
@@ -313,19 +320,15 @@ impl Figure {
             })
             .collect();
         serde_json::json!({
-            "kind": match self.kind {
-                FigureKind::Bar => "bar",
-                FigureKind::GroupedBar => "grouped_bar",
-                FigureKind::Scatter => "scatter",
-            },
+            "kind": "scatter",
             "title": self.title,
             "x_label": self.x_label,
             "y_label": self.y_label,
-            "categories": categories,
-            "series": series,
+            "categories": Vec::<String>::new(),
+            "series": Vec::<Value>::new(),
             "points": points,
             "y_range": self.y_range.map(|(low, high)| [low, high]),
-            "width": if self.kind == FigureKind::Scatter { 4.4 } else { 5.2 },
+            "width": 4.4,
             "height": 3.1,
             "dpi": 300,
             "output": output,
@@ -335,20 +338,13 @@ impl Figure {
     /// Полный pgfplots-блок для вставки в статью.
     pub fn latex(&self) -> String {
         let mut out = String::new();
-        let mut colors: Vec<(String, String)> = Vec::new();
-        for series in &self.series {
-            push_color(&mut colors, &series.color);
-        }
-        if self.points.is_empty() && colors.is_empty() {
-            push_color(&mut colors, ACCENT);
-        }
-
         out.push_str("% generated by visual_app\n");
         out.push_str("\\begin{figure}[t]\n");
         out.push_str("  \\centering\n");
-        for (name, hex) in &colors {
-            out.push_str(&format!("  \\definecolor{{{name}}}{{HTML}}{{{hex}}}\n"));
-        }
+        out.push_str(&format!(
+            "  \\definecolor{{va8B7CF5}}{{HTML}}{{{}}}\n",
+            ACCENT.trim_start_matches('#')
+        ));
         out.push_str("  \\begin{tikzpicture}\n");
         out.push_str("    \\begin{axis}[\n");
         out.push_str("      width=0.48\\textwidth,\n");
@@ -369,256 +365,38 @@ impl Figure {
         out.push_str("      label style={font=\\small},\n");
         out.push_str("      ymajorgrids, grid style={dashed, gray!25},\n");
         out.push_str("      axis lines=left,\n");
-        match self.kind {
-            FigureKind::Bar | FigureKind::GroupedBar => {
-                out.push_str("      ybar,\n");
-                let bars = self.series.len().max(1) as f64;
-                out.push_str(&format!(
-                    "      bar width={}pt,\n",
-                    latex_number(18.0 / bars)
-                ));
-                out.push_str("      enlarge x limits=0.18,\n");
-                let coords: Vec<String> = self
-                    .categories
-                    .iter()
-                    .map(|category| escape_latex(category))
-                    .collect();
-                out.push_str(&format!(
-                    "      symbolic x coords={{{}}},\n      xtick=data,\n",
-                    coords.join(",")
-                ));
-                out.push_str("      xticklabel style={font=\\scriptsize},\n");
-                if self.series.len() > 1 {
-                    out.push_str(
-                        "      legend style={font=\\scriptsize, draw=none, at={(0.5,1.03)},\n        anchor=south, legend columns=-1},\n",
-                    );
-                }
-                out.push_str("    ]\n");
-                for series in &self.series {
-                    let (name, _) = color_for(&colors, &series.color);
-                    let mut coords = String::new();
-                    for (category, value) in self.categories.iter().zip(series.values.iter()) {
-                        if let Some(value) = value.filter(|value| value.is_finite()) {
-                            coords.push_str(&format!(
-                                "({},{}) ",
-                                escape_latex(category),
-                                latex_number(value)
-                            ));
-                        }
-                    }
-                    out.push_str(&format!(
-                        "      \\addplot+[fill={name}!45, draw={name}] coordinates {{{}}};\n",
-                        coords.trim_end()
-                    ));
-                    if self.series.len() > 1 {
-                        out.push_str(&format!(
-                            "      \\addlegendentry{{{}}}\n",
-                            escape_latex(&series.label)
-                        ));
-                    }
-                }
-            }
-            FigureKind::Scatter => {
-                out.push_str(
-                    "      only marks,\n      mark=*,\n      mark size=1.8pt,\n      point meta=explicit symbolic,\n      nodes near coords,\n      nodes near coords style={font=\\scriptsize, anchor=south west},\n",
-                );
-                let (name, _) = colors
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| ("va8B7CF5".into(), "8B7CF5".into()));
-                out.push_str("    ]\n");
-                let mut coords = String::new();
-                for point in &self.points {
-                    if point.x.is_finite() && point.y.is_finite() {
-                        coords.push_str(&format!(
-                            "({},{}) [{}] ",
-                            latex_number(point.x),
-                            latex_number(point.y),
-                            escape_latex(&point.label)
-                        ));
-                    }
-                }
-                out.push_str(&format!(
-                    "      \\addplot+[draw={name}, fill={name}] coordinates {{{}}};\n",
-                    coords.trim_end()
+        out.push_str(
+            "      only marks,\n      mark=*,\n      mark size=1.8pt,\n      \
+             point meta=explicit symbolic,\n      nodes near coords,\n      \
+             nodes near coords style={font=\\scriptsize, anchor=south west},\n",
+        );
+        out.push_str("    ]\n");
+        let mut coords = String::new();
+        for point in &self.points {
+            if point.x.is_finite() && point.y.is_finite() {
+                coords.push_str(&format!(
+                    "({},{}) [{}] ",
+                    latex_number(point.x),
+                    latex_number(point.y),
+                    escape_latex(&point.label)
                 ));
             }
         }
+        out.push_str(&format!(
+            "      \\addplot+[draw=va8B7CF5, fill=va8B7CF5] coordinates {{{}}};\n",
+            coords.trim_end()
+        ));
         out.push_str("    \\end{axis}\n");
         out.push_str("  \\end{tikzpicture}\n");
-        out.push_str(&format!(
-            "  \\caption{{{}}}\n",
-            escape_latex(&self.caption)
-        ));
+        out.push_str(&format!("  \\caption{{{}}}\n", escape_latex(&self.caption)));
         out.push_str(&format!("  \\label{{{}}}\n", self.label));
         out.push_str("\\end{figure}\n");
         out
     }
 }
 
-fn push_color(colors: &mut Vec<(String, String)>, color: &str) {
-    let hex = color.trim_start_matches('#').to_ascii_uppercase();
-    let name = format!("va{hex}");
-    if !colors.iter().any(|(existing, _)| existing == &name) {
-        colors.push((name, hex));
-    }
-}
-
-fn color_for(colors: &[(String, String)], color: &str) -> (String, String) {
-    let hex = color.trim_start_matches('#').to_ascii_uppercase();
-    let name = format!("va{hex}");
-    colors
-        .iter()
-        .find(|(existing, _)| existing == &name)
-        .cloned()
-        .unwrap_or((name.clone(), hex))
-}
-
-/// Английские подписи таблиц и графиков; интерфейс переводит их сам.
-pub fn dataset_table(stats: &DatasetStats) -> LatexTable {
-    let total = stats.total();
-    let mut rows = Vec::new();
-    for (split, count) in &stats.splits {
-        rows.push(vec![
-            title_case(split),
-            count.to_string(),
-            format!("{:.1}", stats.share(*count) * 100.0),
-        ]);
-    }
-    rows.push(vec![
-        "Total".into(),
-        total.to_string(),
-        if total > 0 { "100.0".into() } else { "---".into() },
-    ]);
-    let mut note = Vec::new();
-    if stats.boxes > 0 {
-        note.push(format!("{} boxes", stats.boxes));
-    }
-    if stats.groups > 0 {
-        note.push(format!("{} groups", stats.groups));
-    }
-    if let Some(seed) = stats.seed {
-        note.push(format!("seed {seed}"));
-    }
-    if let Some(fraction) = stats.val_fraction {
-        note.push(format!("validation {:.0}%", fraction * 100.0));
-    }
-    if let Some(fraction) = stats.test_fraction {
-        note.push(format!("test {:.0}%", fraction * 100.0));
-    }
-    LatexTable {
-        caption: "Dataset splits used for training and evaluation.".into(),
-        label: "tab:dataset".into(),
-        header: vec!["Split".into(), "Images".into(), "Share (\\%)".into()],
-        ui_header: vec!["Выборка".into(), "Изображения".into(), "Доля".into()],
-        align: "lrr".into(),
-        rows,
-        source: Some(SPLIT_SUMMARY_PATH.into()),
-        note: if note.is_empty() {
-            Some("Historical split, not a baseline for the new dataset.".into())
-        } else {
-            Some(format!(
-                "{}. Historical split, not a baseline for the new dataset.",
-                note.join(", ")
-            ))
-        },
-    }
-}
-
-pub fn detector_table(rows: &[DetectorRow]) -> LatexTable {
-    let data: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            vec![
-                row.model.clone(),
-                metric_cell(row.map50, 3),
-                metric_cell(row.map50_95, 3),
-                metric_cell(row.precision, 3),
-                metric_cell(row.recall, 3),
-                metric_cell(row.inference_ms, 2),
-                metric_cell(row.parameters_m, 1),
-                metric_cell(row.weights_mb, 1),
-            ]
-        })
-        .collect();
-    LatexTable {
-        caption: "Tobacco detector comparison on the validation split.".into(),
-        label: "tab:detectors".into(),
-        header: vec![
-            "Model".into(),
-            "mAP$_{50}$".into(),
-            "mAP$_{50\\text{--}95}$".into(),
-            "Precision".into(),
-            "Recall".into(),
-            "Latency (ms)".into(),
-            "Params (M)".into(),
-            "Weights (MB)".into(),
-        ],
-        ui_header: vec![
-            "Модель".into(),
-            "mAP50".into(),
-            "mAP50-95".into(),
-            "Precision".into(),
-            "Recall".into(),
-            "Задержка, мс".into(),
-            "Параметры, M".into(),
-            "Веса, MB".into(),
-        ],
-        align: "lrrrrrrr".into(),
-        rows: data,
-        source: Some(MODEL_COMPARISON_PATH.into()),
-        note: Some(
-            "Latency is the per-image inference time reported by the provider. \
-             This is the historical 110-image comparison, not a baseline for the new dataset."
-                .into(),
-        ),
-    }
-}
-
-pub fn mask_table(rows: &[MaskRow]) -> LatexTable {
-    let data: Vec<Vec<String>> = rows
-        .iter()
-        .map(|row| {
-            vec![
-                row.variant.clone(),
-                row.images.to_string(),
-                metric_cell(row.iou, 3),
-                metric_cell(row.precision, 3),
-                metric_cell(row.recall, 3),
-                metric_cell(row.dice, 3),
-                row.status().into(),
-            ]
-        })
-        .collect();
-    LatexTable {
-        caption: "Weed-mask ablation variants and pixel metrics.".into(),
-        label: "tab:masks".into(),
-        header: vec![
-            "Variant".into(),
-            "Images".into(),
-            "IoU".into(),
-            "Precision".into(),
-            "Recall".into(),
-            "Dice".into(),
-            "Status".into(),
-        ],
-        ui_header: vec![
-            "Вариант".into(),
-            "Изображения".into(),
-            "IoU".into(),
-            "Precision".into(),
-            "Recall".into(),
-            "Dice".into(),
-            "Статус".into(),
-        ],
-        align: "lrrrrrr".into(),
-        rows: data,
-        source: Some(MASK_METRICS_PATH.into()),
-        note: Some("Missing values mean the variant was not evaluated.".into()),
-    }
-}
-
-pub fn fps_table(rows: &[FpsRow]) -> LatexTable {
+/// Таблица замеров FPS; строки уже должны быть отсортированы.
+pub fn fps_table(rows: &[FpsRow], sort: FpsSort) -> LatexTable {
     let data: Vec<Vec<String>> = rows
         .iter()
         .map(|row| {
@@ -657,167 +435,123 @@ pub fn fps_table(rows: &[FpsRow]) -> LatexTable {
         align: "lrrrlll".into(),
         rows: data,
         source: Some(FPS_RESULTS_PATH.into()),
-        note: Some("Batch size 1 after warm-up; values are not comparable across devices.".into()),
+        note: Some(format!(
+            "Batch size 1 after warm-up; values are not comparable across devices. \
+             Sorted by {}, {}",
+            sort.column.latex_label(),
+            if sort.descending {
+                "descending"
+            } else {
+                "ascending"
+            }
+        )),
     }
 }
 
-pub fn dataset_figure(stats: &DatasetStats) -> Figure {
-    Figure {
-        key: "dataset_splits",
-        file: "dataset_splits.png",
-        title: "Images per split".into(),
-        kind: FigureKind::Bar,
-        x_label: "Split".into(),
-        y_label: "Images".into(),
-        decimals: 0,
-        categories: stats
-            .splits
-            .iter()
-            .map(|(split, _)| title_case(split))
-            .collect(),
-        series: vec![FigureSeries {
-            label: "Images".into(),
-            values: stats
-                .splits
-                .iter()
-                .map(|(_, count)| Some(*count as f64))
-                .collect(),
-            color: BLUE.into(),
-        }],
-        points: Vec::new(),
-        y_range: None,
-        caption: "Number of images in the dataset splits.".into(),
-        label: "fig:dataset_splits".into(),
-    }
-}
-
-pub fn detector_quality_figure(rows: &[DetectorRow]) -> Figure {
-    Figure {
-        key: "detector_quality",
-        file: "detector_quality.png",
-        title: "Detector quality".into(),
-        kind: FigureKind::GroupedBar,
-        x_label: "Model".into(),
-        y_label: "Score".into(),
-        decimals: 3,
-        categories: rows.iter().map(|row| row.model.clone()).collect(),
-        series: vec![
-            FigureSeries {
-                label: "mAP50-95".into(),
-                values: rows.iter().map(|row| row.map50_95).collect(),
-                color: ACCENT.into(),
-            },
-            FigureSeries {
-                label: "Precision".into(),
-                values: rows.iter().map(|row| row.precision).collect(),
-                color: BLUE.into(),
-            },
-            FigureSeries {
-                label: "Recall".into(),
-                values: rows.iter().map(|row| row.recall).collect(),
-                color: GREEN.into(),
-            },
-        ],
-        points: Vec::new(),
-        y_range: Some((0.0, 1.0)),
-        caption: "Detection quality on the validation split.".into(),
-        label: "fig:detector_quality".into(),
-    }
-}
-
-pub fn detector_speed_figure(rows: &[DetectorRow]) -> Figure {
-    Figure {
-        key: "detector_speed",
-        file: "detector_speed.png",
-        title: "Quality versus inference time".into(),
-        kind: FigureKind::Scatter,
-        x_label: "Inference time (ms)".into(),
-        y_label: "mAP50-95".into(),
-        decimals: 3,
-        categories: Vec::new(),
-        series: vec![FigureSeries {
-            label: "Detectors".into(),
-            values: Vec::new(),
-            color: ACCENT.into(),
-        }],
-        points: rows
-            .iter()
-            .filter_map(|row| match (row.inference_ms, row.map50_95) {
-                (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some(FigurePoint {
-                    x,
-                    y,
-                    label: row.model.clone(),
-                }),
-                _ => None,
+/// Точки «FPS — точность»: нужны и замер скорости, и завершённый прогон.
+pub fn fps_accuracy_points(fps: &[FpsRow], accuracy: &[AccuracyRow]) -> Vec<FigurePoint> {
+    let by_model = accuracy_by_model(accuracy);
+    let mut points: Vec<FigurePoint> = fps
+        .iter()
+        .filter_map(|row| {
+            let value = finite(row.fps).filter(|value| *value > 0.0)?;
+            let accuracy = by_model.get(&model_key(&row.model))?;
+            if !accuracy.value.is_finite() {
+                return None;
+            }
+            Some(FigurePoint {
+                x: value,
+                y: accuracy.value,
+                label: row.model.clone(),
             })
-            .collect(),
-        y_range: Some((0.0, 1.0)),
-        caption: "Detection quality against per-image inference time.".into(),
-        label: "fig:detector_speed".into(),
-    }
+        })
+        .collect();
+    // Легенда под графиком повторяет порядок таблицы: самые быстрые первыми.
+    points.sort_by(|left, right| right.x.total_cmp(&left.x));
+    points
 }
 
-pub fn mask_quality_figure(rows: &[MaskRow]) -> Figure {
-    Figure {
-        key: "mask_quality",
-        file: "mask_quality.png",
-        title: "Weed-mask ablation".into(),
-        kind: FigureKind::GroupedBar,
-        x_label: "Variant".into(),
-        y_label: "Score".into(),
-        decimals: 3,
-        categories: rows.iter().map(|row| row.variant.clone()).collect(),
-        series: vec![
-            FigureSeries {
-                label: "IoU".into(),
-                values: rows.iter().map(|row| row.iou).collect(),
-                color: ACCENT.into(),
-            },
-            FigureSeries {
-                label: "Precision".into(),
-                values: rows.iter().map(|row| row.precision).collect(),
-                color: BLUE.into(),
-            },
-            FigureSeries {
-                label: "Recall".into(),
-                values: rows.iter().map(|row| row.recall).collect(),
-                color: GREEN.into(),
-            },
-        ],
-        points: Vec::new(),
-        y_range: Some((0.0, 1.0)),
-        caption: "Weed-mask quality for the ablation variants.".into(),
-        label: "fig:mask_quality".into(),
-    }
+/// Модели, у которых есть замер FPS, но нет точности.
+pub fn fps_models_without_accuracy(fps: &[FpsRow], accuracy: &[AccuracyRow]) -> Vec<String> {
+    let by_model = accuracy_by_model(accuracy);
+    let mut missing: Vec<String> = fps
+        .iter()
+        .filter(|row| finite(row.fps).is_some() && !by_model.contains_key(&model_key(&row.model)))
+        .map(|row| row.model.clone())
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
 }
 
-pub fn fps_figure(rows: &[FpsRow]) -> Figure {
-    let mut sorted: Vec<&FpsRow> = rows.iter().collect();
-    sorted.sort_by(|left, right| {
-        right
-            .fps
-            .unwrap_or(f64::NEG_INFINITY)
-            .total_cmp(&left.fps.unwrap_or(f64::NEG_INFINITY))
-    });
+/// Происхождение чисел на графике: «модель ← каталог прогона», без повторов.
+pub fn accuracy_provenance(fps: &[FpsRow], accuracy: &[AccuracyRow]) -> Vec<String> {
+    let by_model = accuracy_by_model(accuracy);
+    let mut provenance: Vec<String> = Vec::new();
+    for row in fps {
+        let Some(source) = by_model.get(&model_key(&row.model)) else {
+            continue;
+        };
+        let entry = format!("{} ← {}", row.model, source.run);
+        if !provenance.contains(&entry) {
+            provenance.push(entry);
+        }
+    }
+    provenance
+}
+
+/// График «скорость — точность» по моделям с обоими числами.
+pub fn fps_accuracy_figure(fps: &[FpsRow], accuracy: &[AccuracyRow]) -> Figure {
     Figure {
-        key: "inference_fps",
-        file: "inference_fps.png",
-        title: "Measured throughput".into(),
-        kind: FigureKind::Bar,
-        x_label: "Model".into(),
-        y_label: "FPS".into(),
-        decimals: 1,
-        categories: sorted.iter().map(|row| row.model.clone()).collect(),
-        series: vec![FigureSeries {
-            label: "FPS".into(),
-            values: sorted.iter().map(|row| row.fps).collect(),
-            color: AMBER.into(),
-        }],
-        points: Vec::new(),
+        key: "fps_accuracy",
+        file: "fps_accuracy.png",
+        title: "FPS versus accuracy".into(),
+        x_label: "FPS".into(),
+        y_label: accuracy_axis_label(fps, accuracy),
+        x_decimals: 1,
+        y_decimals: 3,
+        points: fps_accuracy_points(fps, accuracy),
         y_range: None,
-        caption: "Measured inference throughput per model.".into(),
-        label: "fig:inference_fps".into(),
+        caption: "Measured inference throughput against detection accuracy.".into(),
+        label: "fig:fps_accuracy".into(),
     }
+}
+
+fn accuracy_by_model(accuracy: &[AccuracyRow]) -> HashMap<String, &AccuracyRow> {
+    let mut by_model: HashMap<String, &AccuracyRow> = HashMap::new();
+    for row in accuracy {
+        // Список уже содержит один прогон на модель, но ключ не должен
+        // зависеть от суффикса весов в соседнем артефакте.
+        by_model.entry(model_key(&row.model)).or_insert(row);
+    }
+    by_model
+}
+
+/// `yolov8n.pt` и `yolov8n` — одна модель.
+fn model_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = trimmed.strip_suffix(".pt").unwrap_or(trimmed);
+    base.trim().to_ascii_lowercase()
+}
+
+fn accuracy_axis_label(fps: &[FpsRow], accuracy: &[AccuracyRow]) -> String {
+    let by_model = accuracy_by_model(accuracy);
+    let mut labels: Vec<&str> = fps
+        .iter()
+        .filter_map(|row| by_model.get(&model_key(&row.model)))
+        .map(|row| row.label.as_str())
+        .collect();
+    labels.sort_unstable();
+    labels.dedup();
+    match labels.as_slice() {
+        [only] => (*only).to_string(),
+        // Разные задачи дают несравнимые метрики: подпись без конкретики.
+        [] | [_, _, ..] => "Score".into(),
+    }
+}
+
+fn finite(value: Option<f64>) -> Option<f64> {
+    value.filter(|value| value.is_finite())
 }
 
 /// LaTeX-экранирование пользовательских значений в ячейках.
@@ -879,14 +613,6 @@ pub fn short_time(raw: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-fn title_case(raw: &str) -> String {
-    let mut characters = raw.chars();
-    match characters.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
-        None => String::new(),
-    }
-}
-
 fn latex_number(value: f64) -> String {
     let mut text = format!("{value:.4}");
     while text.contains('.') && text.ends_with('0') {
@@ -898,112 +624,12 @@ fn latex_number(value: f64) -> String {
     if text == "-0" { "0".into() } else { text }
 }
 
+/// Путь к каталогу фигур статьи относительно корня репозитория.
+pub fn publication_dir(root: &Path) -> PathBuf {
+    root.join("experiments").join("figures").join("publication")
+}
+
 // --- разбор файлов ---
-
-fn parse_dataset(value: &Value) -> Option<DatasetStats> {
-    let object = value.as_object()?;
-    let mut splits = Vec::new();
-    if let Some(counts) = object.get("split_counts").and_then(Value::as_object) {
-        for name in ["train", "val", "test"] {
-            if let Some(count) = counts.get(name).and_then(Value::as_u64) {
-                splits.push((name.to_string(), count as usize));
-            }
-        }
-        let mut extra: Vec<(String, usize)> = counts
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "train" | "val" | "test"))
-            .filter_map(|(name, value)| {
-                value.as_u64().map(|count| (name.clone(), count as usize))
-            })
-            .collect();
-        extra.sort_by(|left, right| left.0.cmp(&right.0));
-        splits.extend(extra);
-    }
-    if splits.is_empty() {
-        return None;
-    }
-    Some(DatasetStats {
-        dataset: object
-            .get("dataset")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .replace('\\', "/"),
-        images: object.get("images").and_then(Value::as_u64).unwrap_or(0) as usize,
-        boxes: object.get("boxes").and_then(Value::as_u64).unwrap_or(0) as usize,
-        groups: object.get("groups").and_then(Value::as_u64).unwrap_or(0) as usize,
-        seed: object.get("seed").and_then(Value::as_u64),
-        val_fraction: object.get("val_fraction").and_then(Value::as_f64),
-        test_fraction: object.get("test_fraction").and_then(Value::as_f64),
-        splits,
-    })
-}
-
-fn parse_detectors(raw: &str) -> Vec<DetectorRow> {
-    let records = parse_csv(raw);
-    let Some(header) = records.first() else {
-        return Vec::new();
-    };
-    let column = |name: &str| find_column(header, name);
-    let model = column("model");
-    let model_name = column("model_name");
-    let mut rows = Vec::new();
-    for record in records.iter().skip(1) {
-        if record.iter().all(|cell| cell.trim().is_empty()) {
-            continue;
-        }
-        let get = |index: Option<usize>| index.and_then(|index| record.get(index));
-        let Some(model) = get(model).map(|value| value.trim()) else {
-            continue;
-        };
-        if model.is_empty() {
-            continue;
-        }
-        let display = get(model_name)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(model);
-        let number = |name: Option<usize>| number_at(record, name);
-        rows.push(DetectorRow {
-            model: display.to_string(),
-            map50: number(column("metrics/mAP50(B)")),
-            map50_95: number(column("metrics/mAP50-95(B)")),
-            precision: number(column("metrics/precision(B)")),
-            recall: number(column("metrics/recall(B)")),
-            inference_ms: number(column("val_speed_inference_ms").or_else(|| column("test_speed_inference_ms"))),
-            parameters_m: number(column("initial_parameters")).map(|value| value / 1_000_000.0),
-            weights_mb: number(column("best_weights_mb")),
-        });
-    }
-    rows
-}
-
-fn parse_masks(raw: &str) -> Vec<MaskRow> {
-    let records = parse_csv(raw);
-    let Some(header) = records.first() else {
-        return Vec::new();
-    };
-    let column = |name: &str| find_column(header, name);
-    let mut rows = Vec::new();
-    for record in records.iter().skip(1) {
-        let Some(variant) = record.first().map(|value| value.trim()) else {
-            continue;
-        };
-        if variant.is_empty() {
-            continue;
-        }
-        rows.push(MaskRow {
-            variant: variant.to_string(),
-            images: number_at(record, column("images"))
-                .map(|value| value.max(0.0) as usize)
-                .unwrap_or(0),
-            iou: number_at(record, column("mean_iou")),
-            precision: number_at(record, column("mean_precision")),
-            recall: number_at(record, column("mean_recall")),
-            dice: number_at(record, column("mean_dice")),
-        });
-    }
-    rows
-}
 
 fn parse_fps(value: &Value) -> Vec<FpsRow> {
     let Some(object) = value.as_object() else {
@@ -1014,14 +640,17 @@ fn parse_fps(value: &Value) -> Vec<FpsRow> {
         .filter_map(|(model, point)| {
             let point = point.as_object()?;
             let fps = point.get("fps").and_then(Value::as_f64);
-            if !fps.map(|value| value.is_finite() && value > 0.0).unwrap_or(false) {
+            if !fps
+                .map(|value| value.is_finite() && value > 0.0)
+                .unwrap_or(false)
+            {
                 return None;
             }
             Some(FpsRow {
                 model: model.clone(),
                 fps,
-                median_ms: finite(point.get("median_ms")),
-                p95_ms: finite(point.get("p95_ms")),
+                median_ms: finite(point.get("median_ms").and_then(Value::as_f64)),
+                p95_ms: finite(point.get("p95_ms").and_then(Value::as_f64)),
                 device: point
                     .get("device")
                     .and_then(Value::as_str)
@@ -1049,212 +678,417 @@ fn parse_fps(value: &Value) -> Vec<FpsRow> {
     rows
 }
 
-fn finite(value: Option<&Value>) -> Option<f64> {
-    value
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite())
+/// Точность по манифестам прогонов: у каждой модели — последний завершённый.
+///
+/// Исторический `experiments/results/yolo/model_comparison.csv` намеренно не
+/// используется: это прогон на 110 изображениях, а не baseline новой статьи.
+fn parse_accuracy(directory: &Path) -> Vec<AccuracyRow> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<(String, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path.join("manifest.json")) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if value.get("status").and_then(Value::as_str) != Some("complete") {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        runs.push((name, value));
+    }
+    // Имя каталога — «модель-время-хеш»: лексический порядок совпадает
+    // с хронологическим, поэтому поздние прогоны перекрывают ранние.
+    runs.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut latest: HashMap<String, AccuracyRow> = HashMap::new();
+    for (run, value) in runs {
+        let Some(model) = value.pointer("/model/id").and_then(Value::as_str) else {
+            continue;
+        };
+        let task = value
+            .pointer("/model/task")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some((label, metric)) = pick_metric(value.get("metrics"), task) else {
+            continue;
+        };
+        latest.insert(
+            model_key(model),
+            AccuracyRow {
+                model: model.to_string(),
+                label,
+                value: metric,
+                run,
+            },
+        );
+    }
+    let mut rows: Vec<AccuracyRow> = latest.into_values().collect();
+    rows.sort_by(|left, right| left.model.cmp(&right.model));
+    rows
 }
 
-fn number_at(record: &[String], index: Option<usize>) -> Option<f64> {
-    index
-        .and_then(|index| record.get(index))
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite())
-}
-
-fn find_column(header: &[String], name: &str) -> Option<usize> {
-    header
-        .iter()
-        .position(|column| column.trim().eq_ignore_ascii_case(name))
-        .or_else(|| {
-            header
-                .iter()
-                .position(|column| column.trim().to_ascii_lowercase().contains(&name.to_ascii_lowercase()))
-        })
-}
-
-/// Минимальный CSV: поля в кавычках могут содержать запятые и удвоенные кавычки.
-fn parse_csv(raw: &str) -> Vec<Vec<String>> {
-    let mut records = Vec::new();
-    let mut record = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut characters = raw.chars().peekable();
-    while let Some(character) = characters.next() {
-        if quoted {
-            match character {
-                '"' if characters.peek() == Some(&'"') => {
-                    field.push('"');
-                    characters.next();
-                }
-                '"' => quoted = false,
-                other => field.push(other),
+/// Правила те же, что у моста (`_pick_metric`), чтобы страницы «Модели» и
+/// «Графики» не показывали разные числа для одной модели.
+fn pick_metric(metrics: Option<&Value>, task: &str) -> Option<(String, f64)> {
+    let metrics = metrics?.as_object()?;
+    // При равном приоритете выигрывает ключ по алфавиту — так же, как в мосте.
+    let mut best: Option<(u8, String, String, f64)> = None;
+    for (key, value) in metrics {
+        let Some(value) = value.as_f64().filter(|value| value.is_finite()) else {
+            continue;
+        };
+        let Some(score) = metric_score(key, task) else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some((best_score, best_key, _, _)) => {
+                score > *best_score || (score == *best_score && key < best_key)
             }
-        } else {
-            match character {
-                '"' => quoted = true,
-                ',' => record.push(std::mem::take(&mut field)),
-                '\n' => {
-                    record.push(std::mem::take(&mut field));
-                    if record.iter().any(|cell| !cell.trim().is_empty()) {
-                        records.push(std::mem::replace(&mut record, Vec::new()));
-                    } else {
-                        record.clear();
-                    }
-                }
-                '\r' => {}
-                other => field.push(other),
-            }
+        };
+        if better {
+            best = Some((score, key.clone(), metric_label(key), value));
         }
     }
-    if !field.is_empty() || !record.is_empty() {
-        record.push(field);
-        if record.iter().any(|cell| !cell.trim().is_empty()) {
-            records.push(record);
-        }
-    }
-    records
+    best.map(|(_, _, label, value)| (label, value))
 }
 
-/// Путь к каталогу фигур статьи относительно корня репозитория.
-pub fn publication_dir(root: &Path) -> PathBuf {
-    root.join("experiments").join("figures").join("publication")
+/// Приоритет метрик: mAP50-95 важнее mAP50, маски — для сегментации,
+/// mIoU — для семантики.
+fn metric_score(key: &str, task: &str) -> Option<u8> {
+    let low = key.to_ascii_lowercase();
+    if task == "semantic" && low.contains("miou") {
+        return Some(50);
+    }
+    if !low.contains("map") {
+        return None;
+    }
+    let trimmed = low.trim_end_matches([')', '.', ' ']);
+    let mut score: u8 = if low.contains("50-95") || low.contains("50_95") || trimmed.ends_with("map")
+    {
+        40
+    } else if low.contains("map50") || low.contains("map_50") {
+        20
+    } else if low.contains("map75") || low.contains("map_75") {
+        5
+    } else {
+        10
+    };
+    let mask = low.contains("(m)") || low.contains("segm") || low.contains("mask");
+    if task == "segment" {
+        // Для сегментации основная метрика — по маскам.
+        if mask {
+            score += 8;
+        }
+    } else if mask {
+        score = score.saturating_sub(12);
+    }
+    if low.contains("ema") {
+        // Регулярная метрика важнее сглаженной EMA при прочих равных.
+        score = score.saturating_sub(1);
+    }
+    Some(score)
+}
+
+fn metric_label(key: &str) -> String {
+    let low = key.to_ascii_lowercase();
+    let base = if low.contains("miou") {
+        "mIoU"
+    } else if low.contains("50-95") || low.contains("50_95") {
+        "mAP50-95"
+    } else if low.contains("map75") || low.contains("map_75") {
+        "mAP75"
+    } else if low.contains("map50") || low.contains("map_50") {
+        "mAP50"
+    } else {
+        "mAP"
+    };
+    let mask = low.contains("(m)") || low.contains("segm") || low.contains("mask");
+    if mask {
+        format!("{base}(M)")
+    } else {
+        base.to_string()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_root(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "visual_app_figures_{name}_{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("visual_app_figures_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(path.join("experiments/results/yolo")).unwrap();
-        fs::create_dir_all(path.join("experiments/splits")).unwrap();
         fs::create_dir_all(path.join("visual_app")).unwrap();
+        fs::create_dir_all(path.join(REPRODUCTIONS_DIR)).unwrap();
         path
     }
 
-    fn sample_comparison() -> &'static str {
-        "batch,model,best_weights_mb,initial_parameters,metrics/mAP50(B),metrics/mAP50-95(B),metrics/precision(B),metrics/recall(B),val_speed_inference_ms,status\n\
-         14,yolov8n,5.984,3157200,0.99355,0.88001,0.98957,0.97738,4.15,ok\n"
+    fn row(model: &str, fps: Option<f64>, median: Option<f64>) -> FpsRow {
+        FpsRow {
+            model: model.into(),
+            fps,
+            median_ms: median,
+            p95_ms: median.map(|value| value * 1.2),
+            device: "mps".into(),
+            weights_kind: "trained".into(),
+            measured_at: "2026-12-05T14:34:21+00:00".into(),
+        }
+    }
+
+    fn accuracy_row(model: &str, label: &str, value: f64) -> AccuracyRow {
+        AccuracyRow {
+            model: model.into(),
+            label: label.into(),
+            value,
+            run: format!("{model}-20261205T000000Z-test"),
+        }
+    }
+
+    fn models(rows: &[FpsRow]) -> Vec<&str> {
+        rows.iter().map(|row| row.model.as_str()).collect()
     }
 
     #[test]
-    fn csv_supports_quoted_fields() {
-        let rows = parse_csv("a,\"b, c\",\"say \"\"hi\"\"\"\n1,2,3\n");
+    fn fps_rows_are_parsed_and_sorted_by_speed() {
+        let value: Value = serde_json::from_str(
+            r#"{"a":{"fps":10,"device":"cpu"},"b":{"fps":50,"device":"cuda:0"},
+                "c":{"fps":0.0},"d":{"fps":null}}"#,
+        )
+        .unwrap();
+        let rows = parse_fps(&value);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec!["a", "b, c", "say \"hi\""]);
-        assert_eq!(rows[1], vec!["1", "2", "3"]);
+        assert_eq!(rows[0].model, "b");
+        assert_eq!(rows[1].model, "a");
+        assert_eq!(rows[0].device, "cuda:0");
+        assert_eq!(short_time("2026-12-04T11:40:29+00:00"), "2026-12-04 11:40");
+        assert_eq!(short_time(""), "---");
     }
 
     #[test]
-    fn latex_escapes_user_values() {
-        assert_eq!(escape_latex("a_b&c%d"), "a\\_b\\&c\\%d");
-        assert_eq!(escape_latex("x~y^z"), "x\\textasciitilde{}y\\textasciicircum{}z");
+    fn default_sort_puts_the_fastest_first() {
+        let rows = vec![
+            row("slow", Some(10.0), Some(100.0)),
+            row("fast", Some(30.0), Some(33.0)),
+            row("mid", Some(20.0), Some(50.0)),
+        ];
+        let sorted = sorted_fps(&rows, FpsSort::default());
+        assert_eq!(models(&sorted), vec!["fast", "mid", "slow"]);
     }
 
     #[test]
-    fn missing_metrics_become_dashes() {
-        assert_eq!(metric_cell(None, 3), "---");
-        assert_eq!(metric_cell(Some(0.5), 3), "0.500");
-        assert_eq!(metric_cell(Some(f64::NAN), 3), "---");
+    fn numeric_sorting_flips_direction_and_keeps_missing_last() {
+        let rows = vec![
+            row("a", Some(10.0), None),
+            row("b", Some(30.0), Some(5.0)),
+            row("c", None, Some(7.0)),
+        ];
+        let descending = FpsSort {
+            column: FpsSortColumn::Fps,
+            descending: true,
+        };
+        assert_eq!(models(&sorted_fps(&rows, descending)), vec!["b", "a", "c"]);
+        let ascending = FpsSort {
+            column: FpsSortColumn::Fps,
+            descending: false,
+        };
+        assert_eq!(models(&sorted_fps(&rows, ascending)), vec!["a", "b", "c"]);
+
+        let by_median = FpsSort {
+            column: FpsSortColumn::MedianMs,
+            descending: true,
+        };
+        assert_eq!(models(&sorted_fps(&rows, by_median)), vec!["c", "b", "a"]);
     }
 
     #[test]
-    fn detectors_are_parsed_and_converted() {
-        let rows = parse_detectors(sample_comparison());
+    fn text_sorting_is_case_insensitive() {
+        let mut rows = vec![
+            row("YOLOv8s", Some(1.0), None),
+            row("yolov12n", Some(2.0), None),
+        ];
+        rows[0].device = "CPU".into();
+        rows[1].device = "mps".into();
+        let by_model = FpsSort {
+            column: FpsSortColumn::Model,
+            descending: false,
+        };
+        assert_eq!(
+            models(&sorted_fps(&rows, by_model)),
+            vec!["yolov12n", "YOLOv8s"]
+        );
+        let by_device = FpsSort {
+            column: FpsSortColumn::Device,
+            descending: false,
+        };
+        assert_eq!(
+            models(&sorted_fps(&rows, by_device)),
+            vec!["YOLOv8s", "yolov12n"]
+        );
+        let by_model_desc = FpsSort {
+            column: FpsSortColumn::Model,
+            descending: true,
+        };
+        assert_eq!(
+            models(&sorted_fps(&rows, by_model_desc)),
+            vec!["YOLOv8s", "yolov12n"]
+        );
+    }
+
+    #[test]
+    fn toggle_uses_the_natural_direction_of_the_column() {
+        let sort = FpsSort::default();
+        let by_model = sort.toggle(FpsSortColumn::Model);
+        assert_eq!(by_model.column, FpsSortColumn::Model);
+        assert!(!by_model.descending);
+        let flipped = by_model.toggle(FpsSortColumn::Model);
+        assert!(flipped.descending);
+        let by_fps = flipped.toggle(FpsSortColumn::Fps);
+        assert_eq!(by_fps.column, FpsSortColumn::Fps);
+        assert!(by_fps.descending);
+        let flipped_fps = by_fps.toggle(FpsSortColumn::Fps);
+        assert!(!flipped_fps.descending);
+        // Задержка: сначала самые низкие значения.
+        let by_median = sort.toggle(FpsSortColumn::MedianMs);
+        assert_eq!(by_median.column, FpsSortColumn::MedianMs);
+        assert!(!by_median.descending);
+        let by_p95 = sort.toggle(FpsSortColumn::P95Ms);
+        assert!(!by_p95.descending);
+    }
+
+    #[test]
+    fn fps_table_contains_booktabs_source_and_sort_note() {
+        let rows = vec![row("yolov8n", Some(29.231), Some(33.54))];
+        let table = fps_table(
+            &rows,
+            FpsSort {
+                column: FpsSortColumn::MedianMs,
+                descending: false,
+            },
+        );
+        let latex = table.latex();
+        assert!(latex.contains("\\toprule"));
+        assert!(latex.contains("yolov8n & 29.2 & 33.54 & 40.25 & mps & trained"));
+        assert!(latex.contains("\\label{tab:fps}"));
+        assert!(latex.contains("\\detokenize{visual_app/fps_results.json}"));
+        assert!(latex.contains("Sorted by Median (ms), ascending."));
+        assert!(!latex.contains(".."), "примечание не должно кончаться точкой");
+    }
+
+    #[test]
+    fn accuracy_takes_latest_complete_run_per_model() {
+        let root = temp_root("accuracy");
+        let write = |name: &str, status: &str, map50_95: &str| {
+            let directory = root.join(REPRODUCTIONS_DIR).join(name);
+            fs::create_dir_all(&directory).unwrap();
+            let model = name.split('-').next().unwrap();
+            fs::write(
+                directory.join("manifest.json"),
+                format!(
+                    r#"{{"status":"{status}",
+                        "model":{{"id":"{model}","task":"detect"}},
+                        "metrics":{{"metrics/mAP50(B)":0.9,"metrics/mAP50-95(B)":{map50_95}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write("yolov8n-20260101T000000Z-aaaa", "complete", "0.5000");
+        write("yolov8n-20260202T000000Z-bbbb", "complete", "0.7000");
+        write("yolov8s-20260303T000000Z-cccc", "failed", "0.9000");
+
+        let rows = parse_accuracy(&root.join(REPRODUCTIONS_DIR));
         assert_eq!(rows.len(), 1);
         let row = &rows[0];
         assert_eq!(row.model, "yolov8n");
-        assert!((row.parameters_m.unwrap() - 3.1572).abs() < 1e-8);
-        assert_eq!(row.weights_mb, Some(5.984));
-        assert_eq!(row.inference_ms, Some(4.15));
+        assert_eq!(row.label, "mAP50-95");
+        assert!((row.value - 0.7).abs() < 1e-9);
+        assert_eq!(row.run, "yolov8n-20260202T000000Z-bbbb");
     }
 
     #[test]
-    fn detector_table_contains_booktabs_and_source() {
-        let rows = parse_detectors(sample_comparison());
-        let table = detector_table(&rows);
-        let latex = table.latex();
-        assert!(latex.contains("\\toprule"));
-        assert!(latex.contains("yolov8n & 0.994 & 0.880"));
-        assert!(latex.contains("\\label{tab:detectors}"));
-        assert!(latex.contains("\\detokenize{experiments/results/yolo/model_comparison.csv}"));
+    fn accuracy_prefers_map50_95_over_map50() {
+        let metrics: Value = serde_json::from_str(
+            r#"{"metrics/mAP50(B)":0.99,"metrics/mAP50-95(B)":0.88,
+                "metrics/precision(B)":0.97,"fitness":0.88}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pick_metric(Some(&metrics), "detect"),
+            Some(("mAP50-95".to_string(), 0.88))
+        );
+        assert_eq!(pick_metric(None, "detect"), None);
+        assert_eq!(pick_metric(Some(&metrics), "detect").unwrap().0, "mAP50-95");
     }
 
     #[test]
-    fn dataset_summary_is_loaded() {
-        let root = temp_root("dataset");
-        fs::write(
-            root.join(SPLIT_SUMMARY_PATH),
-            r#"{"dataset":"data\\tobacco_yolo","images":110,"boxes":4436,"groups":110,
-               "seed":20260627,"val_fraction":0.15,"test_fraction":0.15,
-               "split_counts":{"train":78,"val":16,"test":16}}"#,
+    fn accuracy_reads_mmdet_and_segment_keys() {
+        let mmdet: Value = serde_json::from_str(
+            r#"{"val/bbox_mAP":0.40,"val/bbox_mAP_50":0.60,"val/ema_mAP":0.39}"#,
         )
         .unwrap();
-        fs::write(
-            root.join(MODEL_COMPARISON_PATH),
-            sample_comparison(),
+        assert_eq!(
+            pick_metric(Some(&mmdet), "detect"),
+            Some(("mAP".to_string(), 0.40))
+        );
+        let segment: Value = serde_json::from_str(
+            r#"{"metrics/mAP50-95(B)":0.50,"metrics/mAP50-95(M)":0.42}"#,
         )
         .unwrap();
-        fs::write(
-            root.join(MASK_METRICS_PATH),
-            "variant,images,mean_iou,mean_precision,mean_recall,mean_dice,notes\nhsv_only,0,,,,,missing\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join(FPS_RESULTS_PATH),
-            r#"{"yolov8n":{"fps":193.9,"device":"cuda:0","median_ms":5.09,"p95_ms":5.74,"weights_kind":"trained","measured_at":"2026-12-04T11:40:29+00:00"}}"#,
-        )
-        .unwrap();
-        let data = ChartsData::load(&root);
-        assert!(data.warnings.iter().all(|warning| warning.contains("не оценены")), "{:?}", data.warnings);
-        let stats = data.dataset.unwrap();
-        assert_eq!(stats.dataset, "data/tobacco_yolo");
-        assert_eq!(stats.total(), 110);
-        assert_eq!(stats.splits[1], ("val".to_string(), 16));
-        assert!((stats.share(16) - 16.0 / 110.0).abs() < 1e-9);
-        assert_eq!(data.detectors.len(), 1);
-        assert_eq!(data.masks.len(), 1);
-        assert!(!data.masks[0].evaluated());
-        assert_eq!(data.fps.len(), 1);
-        assert_eq!(data.fps[0].device, "cuda:0");
+        assert_eq!(
+            pick_metric(Some(&segment), "segment"),
+            Some(("mAP50-95(M)".to_string(), 0.42))
+        );
     }
 
     #[test]
-    fn missing_files_only_warn() {
+    fn missing_sources_only_warn() {
         let root = temp_root("missing");
+        fs::remove_dir_all(root.join(REPRODUCTIONS_DIR)).unwrap();
         let data = ChartsData::load(&root);
-        assert_eq!(data.warnings.len(), 4);
-        assert!(data.dataset.is_none());
+        assert_eq!(data.warnings.len(), 2, "{:?}", data.warnings);
+        assert!(data.fps.is_empty());
+        assert!(data.accuracy.is_empty());
     }
 
     #[test]
-    fn figure_latex_has_coordinates_and_caption() {
-        let stats = DatasetStats {
-            splits: vec![("train".into(), 78), ("val".into(), 16), ("test".into(), 16)],
-            ..DatasetStats::default()
-        };
-        let figure = dataset_figure(&stats);
-        assert!(figure.has_data());
-        let latex = figure.latex();
-        assert!(latex.contains("symbolic x coords={Train,Val,Test}"));
-        assert!(latex.contains("\\addplot+[fill=va60A5FA!45, draw=va60A5FA] coordinates {(Train,78)"));
-        assert!(latex.contains("\\caption{Number of images in the dataset splits.}"));
-        assert!(latex.contains("\\label{fig:dataset_splits}"));
+    fn points_join_both_sources_and_skip_unpaired_models() {
+        let fps = vec![
+            row("yolov8n.pt", Some(29.2), Some(33.5)),
+            row("yolov8s", Some(32.1), Some(30.0)),
+            row("yolov12n", Some(26.5), Some(37.5)),
+        ];
+        let accuracy = vec![
+            accuracy_row("yolov8n", "mAP50-95", 0.75),
+            accuracy_row("yolov8s", "mAP50-95", 0.70),
+        ];
+        let points = fps_accuracy_points(&fps, &accuracy);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].label, "yolov8s");
+        assert_eq!(points[1].label, "yolov8n.pt");
+        assert_eq!(
+            fps_models_without_accuracy(&fps, &accuracy),
+            vec!["yolov12n"]
+        );
+        assert_eq!(accuracy_axis_label(&fps, &accuracy), "mAP50-95");
     }
 
     #[test]
     fn scatter_spec_serialises_points() {
-        let rows = parse_detectors(sample_comparison());
-        let figure = detector_speed_figure(&rows);
-        assert!(figure.has_data());
+        let fps = vec![row("yolov8n", Some(29.2), Some(33.5))];
+        let accuracy = vec![accuracy_row("yolov8n", "mAP50-95", 0.75)];
+        let figure = fps_accuracy_figure(&fps, &accuracy);
         let spec = figure.spec("C:/tmp/x.png");
         assert_eq!(spec["kind"], "scatter");
         assert_eq!(spec["points"][0]["label"], "yolov8n");
@@ -1263,31 +1097,41 @@ mod tests {
     }
 
     #[test]
-    fn empty_mask_figure_has_no_data() {
-        let rows = parse_masks("variant,images,mean_iou,mean_precision,mean_recall,mean_dice,notes\nhsv_only,0,,,,,x\n");
-        let figure = mask_quality_figure(&rows);
-        assert!(!figure.has_data());
-    }
-
-    #[test]
-    fn fps_rows_are_sorted_by_speed() {
-        let value: Value = serde_json::from_str(
-            r#"{"a":{"fps":10,"device":"cpu"},"b":{"fps":50,"device":"cuda:0"}}"#,
-        )
-        .unwrap();
-        let rows = parse_fps(&value);
-        assert_eq!(rows[0].model, "b");
-        assert_eq!(rows[1].model, "a");
-        assert_eq!(short_time("2026-12-04T11:40:29+00:00"), "2026-12-04 11:40");
-    }
-
-    #[test]
-    fn table_escapes_underscored_variant_names() {
-        let rows = parse_masks(
-            "variant,images,mean_iou,mean_precision,mean_recall,mean_dice,notes\nhsv_crop_exclusion,0,,,,,missing\n",
+    fn figure_latex_has_coordinates_and_caption() {
+        let fps = vec![row("yolov8n", Some(29.231), Some(33.5))];
+        let accuracy = vec![accuracy_row("yolov8n", "mAP50-95", 0.75)];
+        let figure = fps_accuracy_figure(&fps, &accuracy);
+        assert!(figure.has_data());
+        let latex = figure.latex();
+        assert!(latex.contains("coordinates {(29.231,0.75) [yolov8n]}"));
+        assert!(
+            latex.contains("\\caption{Measured inference throughput against detection accuracy.}")
         );
-        let latex = mask_table(&rows).latex();
-        assert!(latex.contains("hsv\\_crop\\_exclusion"));
-        assert!(latex.contains("not evaluated"));
+        assert!(latex.contains("\\label{fig:fps_accuracy}"));
+        assert!(latex.contains("ylabel={mAP50-95}"));
+    }
+
+    #[test]
+    fn unpaired_rows_produce_empty_figure() {
+        let fps = vec![row("yolov8n", Some(29.2), Some(33.5))];
+        let figure = fps_accuracy_figure(&fps, &[]);
+        assert!(!figure.has_data());
+        assert_eq!(figure.points.len(), 0);
+    }
+
+    #[test]
+    fn latex_escapes_user_values() {
+        assert_eq!(escape_latex("a_b&c%d"), "a\\_b\\&c\\%d");
+        assert_eq!(
+            escape_latex("x~y^z"),
+            "x\\textasciitilde{}y\\textasciicircum{}z"
+        );
+    }
+
+    #[test]
+    fn missing_metrics_become_dashes() {
+        assert_eq!(metric_cell(None, 3), "---");
+        assert_eq!(metric_cell(Some(0.5), 3), "0.500");
+        assert_eq!(metric_cell(Some(f64::NAN), 3), "---");
     }
 }
