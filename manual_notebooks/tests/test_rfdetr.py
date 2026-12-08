@@ -71,7 +71,10 @@ class RFDETRTest(unittest.TestCase):
         configs = SimpleNamespace(TrainConfig=config, SegmentationTrainConfig=config)
         setattr(configs, spec.constructor + 'Config', lambda: SimpleNamespace(patch_size=12 if spec.task == 'segment' else 16, num_windows=1 if spec.id == 'rf-detr-seg-n' else 2))
         self.enterContext(patch('scripts.backends.rfdetr._provider', return_value=provider))
-        self.enterContext(patch('scripts.backends.rfdetr.importlib.import_module', return_value=configs))
+        # Подменяем importlib только внутри адаптера: глобальный патч ломает
+        # ленивую загрузку нативного модуля cv2 в подготовке полигонов.
+        fake_importlib = SimpleNamespace(import_module=Mock(return_value=configs))
+        self.enterContext(patch('scripts.backends.rfdetr.importlib', fake_importlib))
         return model, provider
 
     def test_registry_and_lazy_factory(self):
@@ -209,6 +212,80 @@ class RFDETRTest(unittest.TestCase):
         record = json.loads(run.manifest.read_text())
         self.assertEqual(len(record['dataset']['splits']['test']['members']), 1)
         self.assertEqual(model.train.call_args.kwargs['resolution'], 384)
+
+    def segment_dataset(self):
+        """Рамки и попиксельная маска табака: источник полигонов для segment."""
+        dataset = self.dataset('segment')
+        for sub in ('a', 'b'):
+            masks = self.root / 'semantic_masks' / sub
+            masks.mkdir(parents=True, exist_ok=True)
+            mask = Image.new('L', (20, 10), 0)
+            mask.paste(1, (8, 4, 12, 7))
+            mask.save(masks / 'same.png')
+        return dataset
+
+    def test_segment_training_stages_polygons_from_masks(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-s']
+        dataset = self.segment_dataset()
+        model, _ = self.provider(spec)
+
+        def train(**args):
+            directory = Path(args['output_dir'])
+            for name in ('checkpoint_best_total.pth', 'last.ckpt'):
+                (directory / name).write_bytes(b'segmentation')
+            (directory / 'training_config.json').write_text('{}')
+
+        model.train.side_effect = train
+        run = self.backend.train(spec, self.artifacts, dataset, TrainConfig(image_size=384))
+        record = json.loads(run.manifest.read_text())
+        self.assertTrue(record['segment']['derived'])
+        self.assertEqual(record['segment']['mask_source'], 'semantic_masks')
+        self.assertEqual(record['segment']['polygons'], 3)
+        staged = yaml.safe_load(Path(record['segment']['yaml']).read_text())
+        self.assertEqual(staged['names'], {0: 'tobacco'})
+        self.assertEqual(staged['nc'], 1)
+        self.assertNotIn('test', staged)
+        self.assertEqual(sorted(record['dataset']['splits']), ['train', 'val'])
+        self.assertEqual(len(record['dataset']['splits']['train']['members']), 2)
+        self.assertEqual(len(record['dataset']['splits']['val']['members']), 1)
+        labels = sorted((run.directory / 'dataset' / 'train' / 'labels').iterdir())
+        self.assertEqual([label.name for label in labels], ['00000000.txt', '00000001.txt'])
+        for label in labels:
+            values = [float(value) for value in label.read_text().split()]
+            self.assertEqual(values[0], 0)
+            self.assertEqual(len(values) % 2, 1)
+            self.assertGreaterEqual(len(values), 7)
+
+    def test_segment_training_with_polygons_skips_staging(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-s']
+        dataset = self.dataset('segment', '0 0.1 0.1 0.9 0.1 0.5 0.9')
+        model, _ = self.provider(spec)
+
+        def train(**args):
+            directory = Path(args['output_dir'])
+            for name in ('checkpoint_best_total.pth', 'last.ckpt'):
+                (directory / name).write_bytes(b'segmentation')
+            (directory / 'training_config.json').write_text('{}')
+
+        model.train.side_effect = train
+        run = self.backend.train(spec, self.artifacts, dataset, TrainConfig(image_size=384))
+        record = json.loads(run.manifest.read_text())
+        self.assertFalse(record['segment']['derived'])
+        self.assertEqual(record['dataset']['yaml'], str(dataset.yaml.resolve()))
+        self.assertFalse((run.directory / 'segment').exists())
+
+    def test_segment_staging_failure_records_failed_run(self):
+        spec = cmn.MODELS_REGESTRY['rf-detr-seg-s']
+        dataset = self.dataset('segment')
+        model, _ = self.provider(spec)
+        with self.assertRaisesRegex(FileNotFoundError, 'masks'):
+            self.backend.train(spec, self.artifacts, dataset, TrainConfig(image_size=384))
+        manifest = next(cmn.RUNS_DIR.glob('*/manifest.json'))
+        record = json.loads(manifest.read_text())
+        self.assertEqual(record['status'], 'failed')
+        self.assertIn('masks', record['error'])
+        self.assertNotIn('dataset', record)
+        model.train.assert_not_called()
 
     def test_missing_artifact_and_training_output(self):
         with self.assertRaises(FileNotFoundError):

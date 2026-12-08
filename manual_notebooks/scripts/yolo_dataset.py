@@ -60,7 +60,8 @@ def describe_dataset(dataset):
             path = Path(entry)
             path = path if path.is_absolute() else base / path
             if path.is_dir():
-                images.extend(sorted(p.resolve() for p in path.rglob('*') if p.suffix.lower() in IMAGE_SUFFIXES))
+                # absolute(), не resolve(): label ищется рядом со ссылкой, а не с её целью.
+                images.extend(sorted(p.absolute() for p in path.rglob('*') if p.suffix.lower() in IMAGE_SUFFIXES))
             elif path.is_file() and path.suffix.lower() == '.txt':
                 lists.append({"path": str(path.resolve()), "sha256": digest(path)})
                 for line in path.read_text().splitlines():
@@ -68,7 +69,7 @@ def describe_dataset(dataset):
                     if line:
                         p = Path(line)
                         # Совместимость с Ultralytics: ./ относительно списка, остальные — cwd.
-                        images.append((path.parent / line if line.startswith('./') else p).resolve())
+                        images.append((path.parent / line if line.startswith('./') else p).absolute())
             else:
                 raise ValueError(f"Invalid split path: {path}")
         if not images:

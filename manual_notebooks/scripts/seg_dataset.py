@@ -1,8 +1,8 @@
 """Подготовка обучения сегментации экземпляров по рамкам и маске табака.
 
 Датасет хранит разметку только рамками (YOLO `detect`), а попиксельные маски —
-отдельными PNG класса `tobacco`. Ultralytics для задачи `segment` ожидает
-полигоны, поэтому модуль строит производный YOLO-seg каталог рядом с каталогом
+отдельными PNG класса `tobacco`. Ultralytics и RF-DETR для задачи `segment`
+ожидают полигоны, поэтому модуль строит производный YOLO-seg каталог рядом с каталогом
 запуска: рамка ∩ маска табака → крупнейшая 8-связная компонента → упрощённый
 полигон. Исходные YAML, разметка и маски не изменяются.
 
@@ -12,6 +12,7 @@ labels. Происхождение разметки попадает в мани
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,8 +34,10 @@ from .dataset_layout import (
 
 # Производный каталог внутри каталога запуска; исходный датасет не меняется.
 STAGED_DIRECTORY = "segment"
-# Полигоны короче этого порога дают пустую маску в Ultralytics.
-MIN_POLYGON_AREA = 4.0
+# Компонента из одного пикселя — шум маски, а не объект.
+MIN_COMPONENT_PIXELS = 2
+# Полигон без площади превращается в пустую маску и не даёт сигнала.
+MIN_POLYGON_AREA = 1.0
 # Доля периметра контура для approxPolyDP: мелкие детали маски не нужны.
 APPROXIMATION_EPSILON = 0.004
 SPLIT_KEYS = ("train", "val", "test")
@@ -59,6 +62,7 @@ class SegmentStage:
     yaml: Path
     root: Path
     source_yaml: Path
+    index: Path | None
     derived: bool
     mask_source: str | None
     mask_mode: str | None
@@ -81,6 +85,7 @@ class SegmentStage:
             "yaml": str(self.yaml),
             "root": str(self.root),
             "source_yaml": str(self.source_yaml),
+            "index": str(self.index) if self.index is not None else None,
             "derived": self.derived,
             "mask_source": self.mask_source,
             "mask_mode": self.mask_mode,
@@ -88,6 +93,7 @@ class SegmentStage:
             "class": {"name": TOBACCO, "index": 0, "source_index": self.class_index},
             "policy": self._policy(),
             "approximation_epsilon": APPROXIMATION_EPSILON if self.mask_source else None,
+            "min_component_pixels": MIN_COMPONENT_PIXELS if self.mask_source else None,
             "min_polygon_area_px": MIN_POLYGON_AREA if self.mask_source else None,
             "splits": {key: dict(value) for key, value in self.splits.items()},
             "objects": self.objects,
@@ -156,7 +162,7 @@ def _mask_values(paths: list[Path]) -> set[int]:
 
 def _has_masks(directory: Path) -> bool:
     """Каталог считается источником масок, только если в нём есть PNG."""
-    return directory.is_dir() and any(directory.glob("*.png"))
+    return directory.is_dir() and any(directory.rglob("*.png"))
 
 
 def _mask_source(root: Path, requested: str | None) -> MaskSource:
@@ -239,6 +245,8 @@ def _box_polygon(coords: list[float], mask, width: int, height: int) -> tuple[li
     total = float(areas.sum())
     if total <= 0:
         return None, None
+    if areas.max() < MIN_COMPONENT_PIXELS:
+        return None, None
     index = 1 + int(np.argmax(areas))
     fraction = float(areas.max()) / total
     component = (labels == index).astype(np.uint8)
@@ -317,8 +325,10 @@ def stage_segment_dataset(
 
     Если разметка уже содержит полигоны единственного класса, каталог не
     создаётся и обучение идёт по исходному YAML. Иначе рядом с каталогом
-    запуска создаётся `segment/` с символьными ссылками на изображения и
-    полигональными labels; исходный датасет не изменяется.
+    запуска создаётся `segment/` с символьными ссылками на изображения
+    (числовые имена исключают коллизии), полигональными labels и `index.json`
+    с соответствием подготовленных и исходных файлов; исходный датасет не
+    изменяется.
     """
     yaml_path = Path(yaml_path).expanduser().resolve()
     if not yaml_path.is_file():
@@ -368,7 +378,7 @@ def stage_segment_dataset(
             for key, images in images_by_split.items()
         }
         return SegmentStage(
-            yaml=yaml_path, root=root, source_yaml=yaml_path, derived=False,
+            yaml=yaml_path, root=root, source_yaml=yaml_path, index=None, derived=False,
             mask_source=None, mask_mode=None, mask_value=None, class_index=class_index,
             splits=split_counts, objects=total_objects, polygons=total_objects,
             derived_polygons=0, copied_polygons=0, dropped_objects=0, skipped_objects=0,
@@ -402,18 +412,20 @@ def stage_segment_dataset(
               "dropped": 0, "skipped": 0, "empty": 0}
     fractions: list[float] = []
     split_counts: dict[str, dict[str, int]] = {}
+    # Числовые имена исключают коллизии одинаковых исходных имён внутри выборки:
+    # labels ищутся заменой images → labels по стеблю и должны быть уникальны.
+    index: dict[str, list[dict[str, str]]] = {}
     for key, images in images_by_split.items():
         image_dir = staged_root / "images" / key
         label_dir = staged_root / "labels" / key
         image_dir.mkdir(parents=True, exist_ok=True)
         label_dir.mkdir(parents=True, exist_ok=True)
-        stems: set[str] = set()
+        members: list[dict[str, str]] = []
         objects_written = 0
-        for image in images:
-            if image.stem in stems:
-                raise ValueError(f"Duplicate image stem in split {key!r}: {image.name}")
-            stems.add(image.stem)
-            (image_dir / image.name).symlink_to(image.resolve())
+        for number, image in enumerate(images):
+            stem = f"{number:08d}"
+            staged_image = image_dir / f"{stem}{image.suffix.lower()}"
+            staged_image.symlink_to(image.resolve())
             lines, image_counts, image_fractions, empty = _derive_image(
                 image, objects_by_image[image], source, class_index
             )
@@ -422,10 +434,20 @@ def stage_segment_dataset(
             counts["empty"] += empty
             fractions.extend(image_fractions)
             objects_written += len(lines)
-            (label_dir / f"{image.stem}.txt").write_text(
+            staged_label = label_dir / f"{stem}.txt"
+            staged_label.write_text(
                 "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
             )
+            members.append({
+                "image": str(staged_image.relative_to(staged_root)),
+                "label": str(staged_label.relative_to(staged_root)),
+                "source_image": str(image),
+                "source_label": str(sibling_path(image, "labels", ".txt")),
+            })
         split_counts[key] = {"images": len(images), "objects": objects_written}
+        index[key] = members
+    index_file = staged_root / "index.json"
+    index_file.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
 
     payload: dict = {"path": str(staged_root)}
     for key in splits:
@@ -441,7 +463,7 @@ def stage_segment_dataset(
         header + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
     return SegmentStage(
-        yaml=staged, root=staged_root, source_yaml=yaml_path, derived=True,
+        yaml=staged, root=staged_root, source_yaml=yaml_path, index=index_file, derived=True,
         mask_source=source.name if source is not None else None,
         mask_mode=source.mode if source is not None else None,
         mask_value=source.value if source is not None else None,

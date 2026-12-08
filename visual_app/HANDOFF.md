@@ -235,6 +235,13 @@ cargo test     # 106 тестов: события, настройки, поря�
   `TRAINED_WEIGHTS_DIR` во временный каталог, поэтому исторические веса и
   `weights/trained/` не изменялись; исходные `data.yaml`, `labels/` и маски
   остались прежними;
+- сегментация RF-DETR проверена реальным прогоном `RFDETRBackend.train`:
+  `rf-detr-seg-n`, 1 эпоха, 384 px, батч 1, `mps`, выборки 25/25,
+  `status=complete`, `val/ema_segm_mAP_50_95` 0.6392; загрузчик RF-DETR
+  принял производный `data.yaml` (25 объектов, маски `[4, 384, 384]` у первого
+  кадра), каталог `<run>/segment/` содержал 170 полигонов из 170 рамок.
+  Для spawn-воркеров DataLoader скрипт запуска имел защиту
+  `if __name__ == "__main__":` (у `bridge/main.py` она есть);
 - проверка выполнялась с перенаправленными `RUNS_DIR` и `TRAINED_WEIGHTS_DIR`
   в `local/semantic_smoke`, поэтому исторические веса и
   `weights/trained/` не изменялись; исходные `data.yaml` и маски остались

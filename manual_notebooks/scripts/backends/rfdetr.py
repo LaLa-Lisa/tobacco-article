@@ -11,8 +11,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .. import common as cmn
-from ..contracts import ModelArtifacts, Prediction, TrainingRun, UnsupportedOperation
+from ..contracts import DatasetSpec, ModelArtifacts, Prediction, TrainingRun, UnsupportedOperation
 from ..rfdetr_dataset import digest, stage_dataset
+from ..seg_dataset import stage_segment_dataset
 
 
 def _provider():
@@ -133,7 +134,16 @@ class RFDETRBackend:
 
         persist()
         try:
-            record['dataset'] = stage_dataset(dataset, directory / 'dataset')
+            # RF-DETR принимает только полигоны для сегментации, поэтому рамки
+            # сначала переводятся в полигоны по маске табака так же, как для
+            # Ultralytics; готовый полигональный YAML используется как есть.
+            data_yaml = dataset.yaml
+            if spec.task == 'segment':
+                segment = stage_segment_dataset(dataset.yaml, directory)
+                record['segment'] = segment.provenance()
+                data_yaml = segment.yaml
+                persist()
+            record['dataset'] = stage_dataset(DatasetSpec(data_yaml, dataset.task), directory / 'dataset')
             persist()
             model = _load_checkpoint(spec, initial.checkpoint, config.device)
             _check_model(spec, model)

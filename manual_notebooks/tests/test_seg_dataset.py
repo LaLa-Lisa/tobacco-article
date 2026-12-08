@@ -102,10 +102,17 @@ class SegmentDatasetTest(unittest.TestCase):
                 self.assertGreaterEqual(len(values), 7)
                 self.assertTrue(all(0.0 <= value <= 1.0 for value in values[1:]))
 
-        image = stage.root / "images" / "train" / "train0.png"
+        image = stage.root / "images" / "train" / "00000000.png"
         self.assertTrue(image.is_symlink())
         self.assertEqual(image.resolve(), (self.images / "train0.png").resolve())
         self.assertTrue(stage.yaml.is_file())
+        index = json.loads(stage.index.read_text(encoding="utf-8"))
+        self.assertEqual(index["train"][0]["image"], "images/train/00000000.png")
+        self.assertEqual(Path(index["train"][0]["source_image"]).resolve(),
+                         (self.images / "train0.png").resolve())
+        self.assertEqual(Path(index["val"][0]["source_image"]).resolve(),
+                         (self.images / "val0.png").resolve())
+        self.assertEqual(stage.provenance()["index"], str(stage.index))
         json.dumps(stage.provenance())
 
     def test_tobacco_value_comes_from_coco_categories(self):
@@ -185,7 +192,7 @@ class SegmentDatasetTest(unittest.TestCase):
         self.assertEqual(stage.skipped_objects, 1)
         self.assertEqual(stage.polygons, 2)
         self.assertEqual(stage.empty_labels, 0)
-        self.assertEqual(len((stage.root / "labels" / "train" / "train0.txt").read_text().splitlines()), 1)
+        self.assertEqual(len((stage.root / "labels" / "train" / "00000000.txt").read_text().splitlines()), 1)
 
     def test_empty_label_file_is_written_for_background(self):
         self.write_image("train0", boxes=[(0, (0.03, 0.03, 0.05, 0.05))], mask=(1, [(10, 10, 22, 22)]))
@@ -195,7 +202,7 @@ class SegmentDatasetTest(unittest.TestCase):
         stage = stage_segment_dataset(self.write_yaml(), self.output)
         self.assertEqual(stage.empty_labels, 1)
         self.assertEqual(stage.skipped_objects, 1)
-        self.assertEqual((stage.root / "labels" / "train" / "train0.txt").read_text(), "")
+        self.assertEqual((stage.root / "labels" / "train" / "00000000.txt").read_text(), "")
 
     def test_mask_size_mismatch_is_reported(self):
         self.write_image("train0", boxes=[(0, (0.5, 0.5, 0.5, 0.5))],

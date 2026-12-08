@@ -269,7 +269,7 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(payload["names"], {0: "tobacco"})
         self.assertEqual(payload["nc"], 1)
         self.assertEqual(payload["train"], "images/train")
-        polygon = (staged.parent / "labels" / "train" / "image0.txt").read_text().split()
+        polygon = (staged.parent / "labels" / "train" / "00000000.txt").read_text().split()
         self.assertEqual(polygon[0], "0")
         self.assertGreaterEqual(len(polygon), 7)
         record = json.loads(run.manifest.read_text())
