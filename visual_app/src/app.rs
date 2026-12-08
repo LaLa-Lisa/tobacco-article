@@ -17,6 +17,7 @@ use crate::dataset::{
     PreviewOptions, PreviewSlot, PREVIEW_MAX_SIDE,
 };
 use crate::figures::{self, ChartsData, FpsSort, FpsSortColumn};
+use crate::logging::{self, Level, log_debug, log_error, log_info, log_warn};
 use crate::pages::{
     charts_page, dataset_page, fps_page, model_detail_page, models_page, pipeline_page,
     training_page,
@@ -268,6 +269,13 @@ impl VisualApp {
         };
         bridge::spawn_discovery(&app.python, app.sender.clone());
         bridge::spawn_devices(&app.python, app.sender.clone());
+        log_info!(
+            "app",
+            "настройки: {} · интерпретатор: {} · моделей выбрано: {}",
+            app.settings_path.display(),
+            app.python.display(),
+            app.settings.selected_models.len()
+        );
         app.start_poller(cx);
         app
     }
@@ -324,14 +332,18 @@ impl VisualApp {
             AppEvent::Discovery(result) => {
                 match result {
                     Ok(discovery) => self.apply_discovery(discovery, true, cx),
-                    Err(message) => self.discovery = DiscoveryState::Failed(message),
+                    Err(message) => {
+                        log_error!("discovery", "мост недоступен: {message}");
+                        self.discovery = DiscoveryState::Failed(message);
+                    }
                 }
                 true
             }
             AppEvent::DiscoveryRefreshed(result) => {
                 self.refresh_in_flight = false;
-                if let Ok(discovery) = result {
-                    self.apply_discovery(discovery, false, cx);
+                match result {
+                    Ok(discovery) => self.apply_discovery(discovery, false, cx),
+                    Err(message) => log_warn!("discovery", "реестр не перечитан: {message}"),
                 }
                 if std::mem::take(&mut self.refresh_pending) {
                     self.refresh_models(cx);
@@ -378,6 +390,7 @@ impl VisualApp {
                         }
                     }
                     Err(message) => {
+                        log_warn!("pipeline", "выборка не прочитана: {message}");
                         self.pipeline.load = PipelineLoad::Failed(message);
                         self.pipeline.stage_loading = false;
                     }
@@ -407,6 +420,7 @@ impl VisualApp {
                         }
                     }
                     Err(message) => {
+                        log_warn!("pipeline", "этапы не посчитаны: {message}");
                         self.pipeline.stage_pending = false;
                         self.clear_pipeline_stages(cx);
                         self.pipeline.stage_error = Some(message);
@@ -425,6 +439,7 @@ impl VisualApp {
                             .insert(key, FigureExport::Done(path));
                     }
                     Err(message) => {
+                        log_warn!("charts", "график не сохранён: {message}");
                         self.charts
                             .figures
                             .insert(key, FigureExport::Failed(message));
@@ -462,6 +477,13 @@ impl VisualApp {
                 .collect::<BTreeSet<String>>();
             self.save_settings();
         }
+        log_info!(
+            "discovery",
+            "реестр: {} моделей, python {} · torch {}",
+            discovery.models.len(),
+            discovery.python_version,
+            discovery.version("torch")
+        );
         self.models = discovery.models.clone();
         let known: BTreeSet<String> = discovery
             .models
@@ -516,9 +538,17 @@ impl VisualApp {
                 if self.settings.resolve_devices(&catalog) {
                     self.save_settings();
                 }
+                log_info!(
+                    "devices",
+                    "доступно {} устройств",
+                    catalog.devices.len()
+                );
                 self.devices = DeviceState::Ready(catalog);
             }
-            Err(message) => self.devices = DeviceState::Failed(message),
+            Err(message) => {
+                log_warn!("devices", "список устройств не получен: {message}");
+                self.devices = DeviceState::Failed(message);
+            }
         }
         if self.page == Page::Pipeline && self.pipeline.detections.is_none() {
             // После появления устройств можно запустить отложенный детектор.
@@ -572,6 +602,7 @@ impl VisualApp {
                     indeterminate,
                     eta_s,
                 } => {
+                    let stage_changed = job.stage != stage;
                     if job.phase == Phase::Queued {
                         job.phase = Phase::Running;
                         job.started = Some(Instant::now());
@@ -581,6 +612,22 @@ impl VisualApp {
                     job.detail = detail;
                     job.indeterminate = indeterminate;
                     job.eta = eta_s;
+                    // В журнал — только смена стадии: полоса прогресса приходит
+                    // несколько раз в секунду и иначе забила бы файл.
+                    if stage_changed {
+                        if let Some(journal) = job.journal.as_ref() {
+                            journal.line(Level::Info, &format!("{} · {}", job.stage, job.detail));
+                        }
+                    }
+                    if logging::enabled(Level::Debug) {
+                        log_debug!(
+                            "jobs",
+                            "{key}: {} {:.0}% {}",
+                            job.stage,
+                            job.fraction * 100.0,
+                            job.detail
+                        );
+                    }
                 }
                 BridgeEvent::Result(result) => {
                     job.phase = Phase::Done;
@@ -588,29 +635,56 @@ impl VisualApp {
                     job.indeterminate = false;
                     job.eta = None;
                     job.stage = "Готово".into();
+                    if let Some(journal) = job.journal.as_ref() {
+                        journal.line(
+                            Level::Info,
+                            &format!("результат: {}", brief(&result, 800)),
+                        );
+                        journal.finish("успех");
+                    }
+                    log_info!("jobs", "{key}: результат {}", brief(&result, 400));
                     if job.action == Action::Predict {
                         prediction_result = Some(result.clone());
                     }
                     job.result = Some(result);
                     job.finished = Some(Instant::now());
                 }
-                BridgeEvent::Error(message) => {
+                BridgeEvent::Error {
+                    message,
+                    traceback,
+                    tail,
+                } => {
                     job.phase = Phase::Failed;
                     job.indeterminate = false;
                     job.eta = None;
                     if job.action == Action::Predict {
                         prediction_error = Some(message.clone());
                     }
+                    if let Some(journal) = job.journal.as_ref() {
+                        journal.line(Level::Error, &message);
+                        if !traceback.trim().is_empty() {
+                            journal.block("трейсбек", traceback.trim_end());
+                        }
+                        if !tail.is_empty() {
+                            journal.block("хвост вывода моста", &tail.join("\n"));
+                        }
+                        journal.finish("ошибка");
+                    }
+                    log_error!("jobs", "{key}: {message}");
                     job.error = Some(message);
                     job.finished = Some(Instant::now());
                 }
                 BridgeEvent::Stderr(line) => {
+                    if let Some(journal) = job.journal.as_ref() {
+                        journal.line(Level::Info, &format!("stderr: {line}"));
+                    }
                     job.log.push(line);
                     if job.log.len() > 12 {
                         job.log.remove(0);
                     }
                 }
                 BridgeEvent::Exited(code) => {
+                    let was_active = job.phase.is_active();
                     // Инференс не меняет веса, поэтому реестр перечитывается
                     // только после обучения, замера или скачивания весов —
                     // иначе каждый клик по кадру запускал бы discovery заново.
@@ -631,11 +705,19 @@ impl VisualApp {
                     {
                         self.running = None;
                     }
-                    if job.phase.is_active() {
+                    if let Some(journal) = job.journal.as_ref() {
+                        let text = match code {
+                            Some(code) => format!("процесс завершился, код {code}"),
+                            None => "процесс завершился без кода возврата".to_string(),
+                        };
+                        journal.line(Level::Info, &text);
+                    }
+                    if was_active {
                         job.finished = Some(Instant::now());
                         job.indeterminate = false;
                         if code == Some(0) {
                             job.phase = Phase::Done;
+                            log_info!("jobs", "{key}: процесс завершился");
                         } else {
                             job.phase = Phase::Failed;
                             if job.error.is_none() {
@@ -644,6 +726,13 @@ impl VisualApp {
                                     None => "Процесс завершился без кода возврата".into(),
                                 });
                             }
+                            match code {
+                                Some(code) => log_warn!("jobs", "{key}: код возврата {code}"),
+                                None => log_warn!("jobs", "{key}: код возврата неизвестен"),
+                            }
+                        }
+                        if let Some(journal) = job.journal.as_ref() {
+                            journal.finish(if code == Some(0) { "успех" } else { "ошибка" });
                         }
                     }
                     finished_key = Some(key.to_string());
@@ -710,6 +799,13 @@ impl VisualApp {
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
         match result {
             Ok(data) => {
+                let split = self.browser.split();
+                log_info!(
+                    "dataset",
+                    "датасет прочитан: {} изображений в «{}»",
+                    split.map(|split| split.images.len()).unwrap_or(0),
+                    split.map(|split| split.name.clone()).unwrap_or_else(|| "—".into())
+                );
                 self.browser.set_data(data);
                 if self.detail.is_some() {
                     // После смены датасета выбранный кадр мог исчезнуть.
@@ -755,7 +851,12 @@ impl VisualApp {
         }
         match result {
             Ok(preview) => self.browser.finish_preview(key, preview),
-            Err(message) => self.browser.fail_preview(key, message),
+            Err(message) => {
+                // Ошибка превью видна на месте карточки; в лог — только в
+                // режиме отладки, иначе прокрутка датасета забьёт файл.
+                log_debug!("dataset", "превью не прочитано: {message}");
+                self.browser.fail_preview(key, message)
+            }
         }
         cx.notify();
         true
@@ -954,7 +1055,10 @@ impl VisualApp {
                 source_width: preview.source_width,
                 source_height: preview.source_height,
             },
-            Err(message) => PreviewSlot::Failed(message),
+            Err(message) => {
+                log_debug!("detail", "кадр не прочитан: {message}");
+                PreviewSlot::Failed(message)
+            }
         };
         cx.notify();
         true
@@ -1535,6 +1639,7 @@ impl VisualApp {
         match bridge::spawn_prediction(&python, &request, generation, sender) {
             Ok(child) => self.pipeline.detection_child = Some(child),
             Err(message) => {
+                log_warn!("pipeline", "инференс кадра не запущен: {message}");
                 self.pipeline.detection_loading = false;
                 self.pipeline.detection_error = Some(message);
             }
@@ -1577,7 +1682,16 @@ impl VisualApp {
                 cx.notify();
             }
             BridgeEvent::Result(value) => self.apply_pipeline_detections(value, cx),
-            BridgeEvent::Error(message) => {
+            BridgeEvent::Error {
+                message,
+                traceback,
+                ..
+            } => {
+                log_error!("pipeline", "инференс кадра: {message}");
+                if !traceback.trim().is_empty() {
+                    // Трейсбек нужен целиком: без него ошибка MPS не читается.
+                    log_error!("pipeline", "трейсбек:\n{}", traceback.trim_end());
+                }
                 self.pipeline.detection_loading = false;
                 self.pipeline.detection_error = Some(message);
                 self.pipeline.detection_stage = "Ошибка".into();
@@ -1587,6 +1701,7 @@ impl VisualApp {
             BridgeEvent::Stderr(_) => {}
             BridgeEvent::Exited(code) => {
                 if self.pipeline.detection_loading {
+                    log_warn!("pipeline", "инференс завершился без результата: {code:?}");
                     self.pipeline.detection_loading = false;
                     if self.pipeline.detection_error.is_none() {
                         self.pipeline.detection_error = Some(match code {
@@ -1606,6 +1721,7 @@ impl VisualApp {
         let summary: PredictionSummary = match serde_json::from_value(value) {
             Ok(summary) => summary,
             Err(error) => {
+                log_warn!("pipeline", "ответ детектора не разобран: {error}");
                 self.pipeline.detection_loading = false;
                 self.pipeline.detection_error =
                     Some(format!("Не удалось разобрать детекции: {error}"));
@@ -2291,6 +2407,7 @@ impl VisualApp {
             }
         };
         if let Some(message) = blocked {
+            log_warn!("jobs", "{key}: не запущено — {message}");
             job.phase = Phase::Failed;
             job.error = Some(message);
             job.finished = Some(Instant::now());
@@ -2318,6 +2435,11 @@ impl VisualApp {
                 job.stage = "Остановлено".into();
                 job.indeterminate = false;
                 job.finished = Some(Instant::now());
+                if let Some(journal) = job.journal.as_ref() {
+                    journal.line(Level::Warn, "остановлено пользователем");
+                    journal.finish("остановлено");
+                }
+                log_warn!("jobs", "{key}: остановлено пользователем");
             }
         }
         if let Some(running) = &self.running {
@@ -2342,7 +2464,7 @@ impl VisualApp {
             else {
                 continue;
             };
-            let request = bridge::build_request(
+            let mut request = bridge::build_request(
                 action,
                 &model_id,
                 &self.settings,
@@ -2358,6 +2480,19 @@ impl VisualApp {
             if let Some(job) = self.jobs.get_mut(&key) {
                 job.token = token;
             }
+            // Журнал открывается до запуска процесса: если мост не стартует,
+            // причина отказа должна остаться на диске.
+            let journal = logging::JobLog::start(action.key(), &model_id);
+            bridge::attach_log(&mut request, journal.bridge_path());
+            journal.block("запрос", &brief(&request, 2000));
+            if let Some(job) = self.jobs.get_mut(&key) {
+                job.journal = Some(journal.clone());
+            }
+            log_info!(
+                "jobs",
+                "{key}: запуск (токен {token}), журнал {}",
+                journal.path().display()
+            );
             match bridge::spawn_job(
                 &self.python,
                 &request,
@@ -2379,6 +2514,9 @@ impl VisualApp {
                     }
                 }
                 Err(message) => {
+                    log_error!("jobs", "{key}: {message}");
+                    journal.line(Level::Error, &message);
+                    journal.finish("не удалось запустить процесс");
                     if let Some(job) = self.jobs.get_mut(&key) {
                         job.phase = Phase::Failed;
                         job.error = Some(message);
@@ -2478,7 +2616,7 @@ impl VisualApp {
                     .flex_shrink_0()
                     .children(tabs),
             )
-            .child(self.header_status())
+            .child(self.header_status(cx))
     }
 
     fn tab(&self, page: Page, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -2505,7 +2643,7 @@ impl VisualApp {
         base.child(page.title())
     }
 
-    fn header_status(&self) -> Div {
+    fn header_status(&self, cx: &mut Context<Self>) -> Div {
         let (color, text) = match &self.discovery {
             DiscoveryState::Loading => (theme::warn(), "поиск окружения".to_string()),
             DiscoveryState::Ready(discovery) => (
@@ -2542,20 +2680,28 @@ impl VisualApp {
                 theme::warn_soft(),
             ));
         }
-        status.child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(24.))
-                .px_2()
-                .rounded(px(6.))
-                .bg(theme::panel())
-                .border_1()
-                .border_color(theme::border())
-                .text_xs()
-                .text_color(theme::muted())
-                .child(format!("выбрано {}", self.selected.len())),
-        )
+        status
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(24.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .text_color(theme::muted())
+                    .child(format!("выбрано {}", self.selected.len())),
+            )
+            // Каталог логов открывается из шапки: он нужен и тогда, когда
+            // задача «просто зависла» и ошибки в интерфейсе нет.
+            .child(
+                widgets::button("Логи", ButtonKind::Ghost, true)
+                    .id("open-logs")
+                    .on_click(cx.listener(|_, _, _, _| logging::reveal(&logging::root()))),
+            )
     }
 
     fn error_banner(&self, message: &str, cx: &mut Context<Self>) -> Div {
@@ -2635,6 +2781,17 @@ impl Render for VisualApp {
             .text_color(theme::text())
             .child(self.header(cx))
             .child(self.content(window, cx))
+    }
+}
+
+/// Короткое представление JSON: журнал не должен расти от одного ответа.
+fn brief(value: &Value, limit: usize) -> String {
+    let raw = serde_json::to_string(value).unwrap_or_default();
+    if raw.chars().count() <= limit {
+        raw
+    } else {
+        let short: String = raw.chars().take(limit).collect();
+        format!("{short}…")
     }
 }
 

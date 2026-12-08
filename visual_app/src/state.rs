@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::logging::log_warn;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Models,
@@ -628,10 +630,22 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| Self::parse(&raw))
-            .unwrap_or_default()
+        // Отсутствие файла — обычный первый запуск, а вот испорченный файл
+        // означает потерю выбора устройств и путей, поэтому он попадает в лог.
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match Self::parse(&raw) {
+            Some(settings) => settings,
+            None => {
+                log_warn!(
+                    "settings",
+                    "{} не разобран, взяты значения по умолчанию",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
     }
 
     /// Разбирает JSON настроек, допуская BOM в начале файла: его добавляет
@@ -642,8 +656,15 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) {
-        if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, raw);
+        let Ok(raw) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        if let Err(error) = std::fs::write(path, raw) {
+            log_warn!(
+                "settings",
+                "не удалось сохранить {}: {error}",
+                path.display()
+            );
         }
     }
 
@@ -833,6 +854,9 @@ pub struct JobState {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub log: Vec<String>,
+    /// Журнал задачи на диске: события, stderr моста и трейсбек ошибки.
+    /// Открывается при запуске процесса и остаётся до следующей попытки.
+    pub journal: Option<std::sync::Arc<crate::logging::JobLog>>,
     pub started: Option<Instant>,
     pub finished: Option<Instant>,
 }
@@ -852,6 +876,7 @@ impl JobState {
             result: None,
             error: None,
             log: Vec::new(),
+            journal: None,
             started: None,
             finished: None,
         }
@@ -867,8 +892,14 @@ impl JobState {
         self.result = None;
         self.error = None;
         self.log.clear();
+        self.journal = None;
         self.started = None;
         self.finished = None;
+    }
+
+    /// Файл журнала задачи, если процесс уже запускался.
+    pub fn journal_path(&self) -> Option<&Path> {
+        self.journal.as_ref().map(|journal| journal.path())
     }
 
     pub fn elapsed(&self) -> Option<Duration> {

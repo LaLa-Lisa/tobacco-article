@@ -4,6 +4,10 @@
 поэтому вывод библиотек провайдера (Ultralytics, RF-DETR, PyTorch) уводится
 в отдельную трубу и разбирается потоком-наблюдателем. Так прогресс обучения
 не смешивается с событиями и не забивает канал тысячами строк tqdm.
+
+Тот же поток-наблюдатель пишет захваченный вывод в файл журнала задачи
+(`FileLog`). Файл открывает сам мост, а не интерфейс: строки доходят до диска
+даже тогда, когда интерпретатор падает до отправки события об ошибке.
 """
 from __future__ import annotations
 
@@ -14,12 +18,35 @@ import re
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
+from pathlib import Path
 
 # Строка вида "12/50" встречается и в таблице эпох Ultralytics, и в полосе
 # прогресса RF-DETR; знаменатель сверяется с запрошенным числом эпох.
 FRACTION = re.compile(r"(?<!\d)(\d{1,5})\s*/\s*(\d{1,5})(?!\d)")
 # tqdm перерисовывает строку через CR и стирает её управляющими кодами.
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# Журналы задач: рядом с `settings.json` приложения, как и `fps_results.json`.
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs" / "jobs"
+# Предел одного файла: длинное обучение не должно забить диск хвостом tqdm.
+LOG_LIMIT = 16 * 1024 * 1024
+
+
+def utc_stamp() -> str:
+    """Время в UTC с миллисекундами: строки моста и приложения сравнимы."""
+    now = datetime.now(timezone.utc)
+    return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+
+
+def file_stamp() -> str:
+    """`20261208-130541` для имён файлов: тот же вид, что у журналов Rust."""
+    return utc_stamp().replace("-", "").replace(":", "").replace("T", "-")[:15]
+
+
+def _slug(raw: str) -> str:
+    """Идентификатор модели в имени файла: только безопасные символы."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
+    return cleaned or "model"
 
 
 class EventChannel:
@@ -65,6 +92,8 @@ class LogTap(threading.Thread):
         self.read_fd = channel.read_fd
         self.lines: collections.deque[str] = collections.deque(maxlen=tail_size)
         self.on_line = None
+        # Необязательный приёмник всех строк — журнал задачи на диске.
+        self.sink = None
 
     def run(self) -> None:
         pending = ""
@@ -92,6 +121,13 @@ class LogTap(threading.Thread):
         if not line:
             return
         self.lines.append(line)
+        sink = self.sink
+        if sink is not None:
+            try:
+                sink(line)
+            except Exception:
+                # Запись журнала не должна ронять саму задачу.
+                pass
         handler = self.on_line
         if handler is None:
             return
@@ -103,6 +139,101 @@ class LogTap(threading.Thread):
 
     def tail(self, count: int = 16) -> list[str]:
         return list(self.lines)[-count:]
+
+
+def job_log_path(payload: dict) -> Path:
+    """Куда писать «сырой» лог: путь из запроса или `logs/jobs` рядом с мостом.
+
+    Приложение передаёт путь в поле `log`, чтобы имя файла совпадало с журналом
+    задачи Rust (`<время>-<действие>-<модель>.bridge.log`). При отдельном
+    запуске моста путь выводится из самого запроса.
+    """
+    raw = payload.get("log")
+    if raw:
+        return Path(str(raw))
+    action = str(payload.get("action") or "job")
+    model = str(payload.get("model_id") or "model")
+    stem = f"{file_stamp()}-{_slug(action)}-{_slug(model)}"
+    return LOG_DIR / f"{stem}.bridge.log"
+
+
+class FileLog:
+    """Журнал задачи, который пишет сам мост.
+
+    Интерфейс ведёт свой журнал событий и получает трейсбек в событии `error`.
+    Но весь вывод библиотек остаётся в трубе процесса моста, поэтому здесь он
+    сразу попадает на диск: при падении интерпретатора (Metal, OOM, segfault)
+    последние строки уже записаны.
+    """
+
+    def __init__(self, path: Path, limit: int = LOG_LIMIT) -> None:
+        self.path = path
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._written = 0
+        self._file = None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._file = path.open("a", encoding="utf-8", errors="replace", buffering=1)
+
+    @classmethod
+    def open(cls, path: Path, limit: int = LOG_LIMIT) -> "FileLog | None":
+        """Открывает журнал; недоступный каталог не должен ломать задачу."""
+        try:
+            return cls(path, limit)
+        except OSError:
+            return None
+
+    def _write(self, text: str) -> None:
+        if self._file is None:
+            return
+        with self._lock:
+            if self._written >= self.limit:
+                return
+            data = text if text.endswith("\n") else text + "\n"
+            try:
+                self._file.write(data)
+                # Строки tqdm приходят часто, но сброс на диск после каждой —
+                # это как раз то, что делает хвост полезным при падении.
+                self._file.flush()
+            except (OSError, ValueError):
+                self._file = None
+                return
+            self._written += len(data.encode("utf-8", "replace"))
+            if self._written >= self.limit:
+                try:
+                    self._file.write(f"{utc_stamp()} WARN  журнал обрезан: предел {self.limit} байт\n")
+                    self._file.flush()
+                except (OSError, ValueError):
+                    self._file = None
+
+    def write(self, level: str, message: str) -> None:
+        """Строка с уровнем: сообщения моста и итог задачи."""
+        self._write(f"{utc_stamp()} {level:<5} {message}")
+
+    def library(self, line: str) -> None:
+        """Строка вывода библиотек: без собственной метки уровня."""
+        clean = ANSI.sub("", line).rstrip()
+        if clean:
+            self._write(f"{utc_stamp()} {clean}")
+
+    def note(self, message: str) -> None:
+        """Сообщение о стадии прогресса."""
+        self.write("INFO", message)
+
+    def block(self, header: str, body: str) -> None:
+        """Многострочный блок: трейсбек, запрос или результат."""
+        self.write("INFO", f"{header}:")
+        for line in body.rstrip().splitlines():
+            self._write(f"{utc_stamp()}     | {line}")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._file is not None:
+                try:
+                    self._file.close()
+                except (OSError, ValueError):
+                    pass
+                self._file = None
 
 
 class Progress:
@@ -120,7 +251,7 @@ class Progress:
     ETA_MIN_SPAN_S = 4.0
     ETA_SAMPLE_LIMIT = 600
 
-    def __init__(self, channel: EventChannel) -> None:
+    def __init__(self, channel: EventChannel, on_step=None) -> None:
         self.channel = channel
         self.fraction = 0.0
         self.stage = "Starting"
@@ -129,6 +260,10 @@ class Progress:
         self.eta_s: float | None = None
         # Доля, с которой начинается сам прогон; шаги подготовки её не меняют.
         self.eta_floor = 0.0
+        # Необязательный приёмник сообщений о стадиях — журнал задачи на диске.
+        self.on_step = on_step
+        self._logged = ("", "")
+        self._logged_at = 0.0
         self._samples: collections.deque[tuple[float, float]] = collections.deque(
             maxlen=self.ETA_SAMPLE_LIMIT
         )
@@ -155,6 +290,7 @@ class Progress:
             self.indeterminate = indeterminate
         now = time.monotonic()
         self._track(now)
+        self._log_step(now)
         if not force and now - self._last_emit < 0.15:
             return
         self._last_emit = now
@@ -168,6 +304,27 @@ class Progress:
         if self.eta_s is not None:
             payload["eta_s"] = round(self.eta_s, 1)
         self.channel.emit("progress", **payload)
+
+    def _log_step(self, now: float) -> None:
+        """Пишет в журнал смену стадии и редкие уточнения описания.
+
+        Полоса прогресса обновляется несколько раз в секунду; в файл попадает
+        только то, по чему восстанавливается ход задачи.
+        """
+        sink = self.on_step
+        if sink is None:
+            return
+        stage_changed = self.stage != self._logged[0]
+        unchanged = (self.stage, self.detail) == self._logged
+        if not stage_changed and (unchanged or now - self._logged_at < 2.0):
+            return
+        self._logged = (self.stage, self.detail)
+        self._logged_at = now
+        try:
+            sink(f"{self.stage} · {self.detail}")
+        except Exception:
+            # Наблюдение не должно ронять саму задачу.
+            pass
 
     def _track(self, now: float) -> None:
         self._samples.append((now, self.fraction))
@@ -292,9 +449,15 @@ def training_parser(progress: Progress, epochs: int, *, start: float = 0.10, spa
     return tracker.handle
 
 
-def describe_failure(exc: BaseException, tap: LogTap | None) -> dict:
+def describe_failure(exc: BaseException, tap: LogTap | None, log_path=None) -> dict:
+    """Диагностика для интерфейса и журнала задачи.
+
+    `traceback` и `log` приложение сохраняет только в файл: в карточке ошибки
+    остаётся `message`, а полный разбор — в `logs/jobs`.
+    """
     return {
         "message": f"{type(exc).__name__}: {exc}",
         "traceback": traceback.format_exc()[-8000:],
         "log": tap.tail(16) if tap is not None else [],
+        "log_path": str(log_path) if log_path is not None else "",
     }

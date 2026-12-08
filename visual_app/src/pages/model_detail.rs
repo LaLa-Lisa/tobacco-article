@@ -701,26 +701,47 @@ fn inference_controls(
                 )),
         );
 
+    let journal = job.and_then(|job| job.journal_path().map(Path::to_path_buf));
     if let Some(error) = detail
         .prediction_error
         .clone()
         .or_else(|| job.and_then(|job| job.error.clone()))
     {
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(px(6.))
-                .bg(theme::bad_soft())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::bad())
-                        .child(error),
-                ),
-        );
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .bg(theme::bad_soft())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::bad())
+                    .child(error),
+            );
+        if let Some(journal) = journal {
+            let target = journal.clone();
+            block = block.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(widgets::faint(format!(
+                        "журнал: {}",
+                        crate::state::short_path(&journal.display().to_string())
+                    )))
+                    .child(
+                        widgets::button("Открыть лог", ButtonKind::Ghost, true)
+                            .id("open-log-inference")
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                crate::logging::reveal(&target)
+                            })),
+                    ),
+            );
+        }
+        card = card.child(block);
     }
     card
 }

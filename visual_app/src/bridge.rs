@@ -12,6 +12,7 @@ use std::thread;
 use serde_json::Value;
 
 use crate::dataset::{DatasetData, PreviewImage, PreviewKey};
+use crate::logging::{log_debug, log_warn};
 use crate::state::{Action, DeviceCatalog, Discovery, ModelInfo, Settings, file_exists};
 
 /// Порог, при котором мост считает детекции. Интерфейс фильтрует их ползунком,
@@ -30,7 +31,14 @@ pub enum BridgeEvent {
         eta_s: Option<f32>,
     },
     Result(Value),
-    Error(String),
+    /// Ошибка задачи: текст для интерфейса и диагностика для файла журнала.
+    /// Мост присылает трейсбек и хвост вывода библиотек, но интерфейсу они не
+    /// помещаются — их место в `logs/jobs`.
+    Error {
+        message: String,
+        traceback: String,
+        tail: Vec<String>,
+    },
     Stderr(String),
     Exited(Option<i32>),
 }
@@ -205,6 +213,13 @@ pub fn prediction_request(model_id: &str, image: &str, device: &str) -> Value {
     })
 }
 
+/// Сообщает мосту, куда писать захваченный вывод библиотек. Мост открывает
+/// этот файл сам, поэтому хвост переживает падение интерпретатора до отправки
+/// события об ошибке.
+pub fn attach_log(request: &mut Value, path: &Path) {
+    request["log"] = Value::String(path.to_string_lossy().into_owned());
+}
+
 pub fn parse_event(line: &str) -> Option<BridgeEvent> {
     let value: Value = serde_json::from_str(line).ok()?;
     let kind = value.get("event")?.as_str()?;
@@ -244,7 +259,27 @@ pub fn parse_event(line: &str) -> Option<BridgeEvent> {
                 .and_then(Value::as_str)
                 .unwrap_or("задача завершилась ошибкой")
                 .to_string();
-            Some(BridgeEvent::Error(message))
+            let traceback = value
+                .get("traceback")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let tail = value
+                .get("log")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(BridgeEvent::Error {
+                message,
+                traceback,
+                tail,
+            })
         }
         _ => None,
     }
@@ -260,6 +295,13 @@ pub fn spawn_job(
 ) -> Result<Arc<Mutex<Child>>, String> {
     let payload = serde_json::to_vec(request)
         .map_err(|error| format!("Не удалось сериализовать запрос: {error}"))?;
+    log_debug!(
+        "bridge",
+        "запуск {} {} run: {} байт запроса",
+        python.display(),
+        bridge_script().display(),
+        payload.len()
+    );
     let mut child = command(python)
         .arg("-u")
         .arg(bridge_script())
@@ -295,12 +337,22 @@ pub fn spawn_job(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(event) = parse_event(&line) {
-                    let _ = sender.send(AppEvent::Job {
-                        key: key.clone(),
-                        token,
-                        event,
-                    });
+                match parse_event(&line) {
+                    Some(event) => {
+                        let _ = sender.send(AppEvent::Job {
+                            key: key.clone(),
+                            token,
+                            event,
+                        });
+                    }
+                    // Не-JSON строка означает, что мост не успел увести вывод
+                    // библиотеки в свою трубу (падение до `EventChannel`).
+                    // В интерфейсе такие строки не видны, поэтому — в лог.
+                    None => log_warn!(
+                        "bridge",
+                        "не JSON-событие в stdout задачи {key}: {}",
+                        line.chars().take(300).collect::<String>()
+                    ),
                 }
             }
         });
@@ -403,8 +455,15 @@ pub fn spawn_prediction(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if let Some(event) = parse_event(&line) {
-                    let _ = sender.send(AppEvent::PipelineDetection { generation, event });
+                match parse_event(&line) {
+                    Some(event) => {
+                        let _ = sender.send(AppEvent::PipelineDetection { generation, event });
+                    }
+                    None => log_warn!(
+                        "bridge",
+                        "не JSON-событие в stdout инференса: {}",
+                        line.chars().take(300).collect::<String>()
+                    ),
                 }
             }
             // Код возврата отправляется после EOF stdout: иначе `Exited` мог бы
@@ -711,11 +770,53 @@ mod tests {
             other => panic!("неожиданное событие: {other:?}"),
         }
         match parse_event(r#"{"event": "error", "message": "PermissionError: denied"}"#) {
-            Some(BridgeEvent::Error(message)) => {
+            Some(BridgeEvent::Error { message, traceback, tail }) => {
                 assert!(message.contains("PermissionError"));
+                // Старое событие без диагностики не должно ломать разбор.
+                assert!(traceback.is_empty());
+                assert!(tail.is_empty());
             }
             other => panic!("неожиданное событие: {other:?}"),
         }
+    }
+
+    #[test]
+    fn error_event_keeps_traceback_and_tail_for_the_job_log() {
+        let line = json!({
+            "event": "error",
+            "message": "RuntimeError: MPS backend out of memory",
+            "traceback": "Traceback (most recent call last):\n  File \"jobs.py\", line 300",
+            "log": ["Ultralytics 8.3.0", "MPS out of memory"],
+        })
+        .to_string();
+        match parse_event(&line) {
+            Some(BridgeEvent::Error {
+                message,
+                traceback,
+                tail,
+            }) => {
+                assert_eq!(message, "RuntimeError: MPS backend out of memory");
+                assert!(traceback.contains("jobs.py"));
+                assert_eq!(tail, vec!["Ultralytics 8.3.0", "MPS out of memory"]);
+            }
+            other => panic!("неожиданное событие: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn job_log_path_is_attached_to_the_request() {
+        let mut request = build_request(
+            Action::Fps,
+            "yolov8n",
+            &Settings::default(),
+            None,
+            Some("/frames"),
+        );
+        attach_log(&mut request, Path::new("/tmp/logs/jobs/job.bridge.log"));
+        assert_eq!(
+            request.get("log").and_then(Value::as_str),
+            Some("/tmp/logs/jobs/job.bridge.log")
+        );
     }
 
     #[test]

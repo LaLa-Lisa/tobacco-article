@@ -15,6 +15,7 @@ import argparse
 import csv
 import importlib.metadata
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -497,12 +498,29 @@ def _read_request(source: str) -> dict:
 
 def execute(payload: dict) -> int:
     import jobs
-    from events import EventChannel, LogTap, Progress, describe_failure
+    from events import (
+        EventChannel,
+        FileLog,
+        LogTap,
+        Progress,
+        describe_failure,
+        job_log_path,
+    )
 
     channel = EventChannel()
     tap = LogTap(channel)
+    # Журнал задачи пишет сам мост: хвост вывода библиотек должен дожить до
+    # диска, даже если интерпретатор упадёт до отправки события об ошибке.
+    job_log = FileLog.open(job_log_path(payload))
+    if job_log is not None:
+        tap.sink = job_log.library
+        job_log.write(
+            "INFO",
+            f"старт {payload.get('action')}:{payload.get('model_id')}, процесс {os.getpid()}",
+        )
+        job_log.block("запрос", json.dumps(payload, ensure_ascii=False, indent=2))
     tap.start()
-    progress = Progress(channel)
+    progress = Progress(channel, on_step=(job_log.note if job_log is not None else None))
     channel.emit("ready", action=payload["action"], model_id=payload["model_id"])
     progress.update(0.0, stage="Starting", detail="подготовка процесса", indeterminate=True, force=True)
     try:
@@ -516,10 +534,25 @@ def execute(payload: dict) -> int:
             except Exception:
                 pass
         time.sleep(0.3)
-        failure = describe_failure(exc, tap)
+        failure = describe_failure(
+            exc, tap, job_log.path if job_log is not None else None
+        )
+        if job_log is not None:
+            job_log.write("ERROR", failure["message"])
+            if failure["traceback"].strip():
+                job_log.block("трейсбек", failure["traceback"])
+            if failure["log"]:
+                job_log.block("хвост вывода", "\n".join(failure["log"]))
+            job_log.write("ERROR", "итог: ошибка")
+            job_log.close()
         channel.emit("error", **failure)
         channel.close()
         return 1
+    if job_log is not None:
+        # В результате инференса все рамки и контуры: в журнал только начало.
+        job_log.block("результат", json.dumps(result, ensure_ascii=False)[:4000])
+        job_log.write("INFO", "итог: успех")
+        job_log.close()
     channel.emit("result", ok=True, result=result)
     channel.close()
     return 0

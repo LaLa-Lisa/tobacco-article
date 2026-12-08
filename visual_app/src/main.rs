@@ -5,6 +5,7 @@ mod bridge;
 mod charts;
 mod dataset;
 mod figures;
+mod logging;
 mod pages;
 mod pipeline;
 mod state;
@@ -16,13 +17,36 @@ use gpui::{
 };
 
 use crate::app::VisualApp;
+use crate::logging::log_info;
 
 /// Точка входа: одно окно с четырьмя страницами исследования.
 fn main() {
+    // Лог поднимается до окна: ошибки обнаружения окружения и паники при
+    // создании интерфейса должны попасть в файл, а не только в терминал.
+    logging::init();
+    logging::install_panic_hook();
+    log_info!(
+        "app",
+        "запуск visual_app {} · {} {} · каталог {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        bridge::app_dir().display()
+    );
+    match logging::session_path() {
+        Some(path) => log_info!("app", "сессионный лог: {}", path.display()),
+        None => log_info!(
+            "app",
+            "логирование выключено ({}=off) или каталог недоступен",
+            logging::LEVEL_ENV
+        ),
+    }
+
     Application::new().run(|cx: &mut App| {
         // Quit the process once the last window has been closed.
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
+                log_info!("app", "последнее окно закрыто, выход");
                 cx.quit();
             }
         })

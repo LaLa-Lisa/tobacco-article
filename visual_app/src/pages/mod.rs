@@ -338,6 +338,7 @@ pub fn job_row(
     let error = job.and_then(|job| job.error.clone());
     let result = job.and_then(|job| job.result.clone());
     let log = job.map(|job| job.log.clone()).unwrap_or_default();
+    let journal = job.and_then(|job| job.journal_path().map(Path::to_path_buf));
     let elapsed = job.map(JobState::elapsed_label).unwrap_or_default();
     let eta = job.and_then(JobState::eta_label);
     let active = phase.is_active();
@@ -538,21 +539,48 @@ pub fn job_row(
         row = row.child(result_line(action, result));
     }
     if let Some(error) = error.as_ref() {
-        row = row.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded(px(6.))
-                .bg(theme::bad_soft())
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::bad())
-                        .child(error.clone()),
-                ),
-        );
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .bg(theme::bad_soft())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::bad())
+                    .child(error.clone()),
+            );
+        // Путь к журналу рядом с ошибкой: по нему видно, что именно сохранилось.
+        if let Some(journal) = journal {
+            let target = journal.clone();
+            block = block.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(widgets::faint(truncate_line(
+                        &format!(
+                            "журнал: {}",
+                            crate::state::short_path(&journal.display().to_string())
+                        ),
+                        90,
+                    )))
+                    .child(
+                        widgets::button("Открыть лог", ButtonKind::Ghost, true)
+                            .id(SharedString::from(format!(
+                                "open-log-{action_key}-{}",
+                                model.id
+                            )))
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                crate::logging::reveal(&target)
+                            })),
+                    ),
+            );
+        }
+        row = row.child(block);
         if let Some(last) = log.last() {
             row = row.child(widgets::faint(truncate_line(last, 140)));
         }

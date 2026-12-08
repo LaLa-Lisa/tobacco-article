@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -151,9 +152,13 @@ def _remember_fps(model_id: str, result: dict) -> None:
             json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         temporary.replace(FPS_RESULTS)
-    except OSError:
-        # История замеров не должна превращать успешный замер в ошибку.
-        pass
+    except OSError as error:
+        # История замеров не превращает успешный замер в ошибку, но и молчать
+        # о потере точки нельзя: stderr уходит в журнал задачи (`FileLog`).
+        print(
+            f"visual_app: не удалось сохранить {FPS_RESULTS}: {error}",
+            file=sys.stderr,
+        )
 
 
 def train(payload: dict, progress: Progress, tap) -> dict:
