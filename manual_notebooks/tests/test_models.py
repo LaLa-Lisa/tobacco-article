@@ -234,6 +234,76 @@ class ModelsTest(unittest.TestCase):
         self.assertEqual(list(cmn.RUNS_DIR.glob("*")), [])
         model.train.assert_not_called()
 
+    def segment_dataset(self):
+        """Рамки и попиксельная маска табака: источник полигонов для segment."""
+        dataset = self.root / "dataset"
+        images, labels, masks = dataset / "images", dataset / "labels", dataset / "semantic_masks"
+        for directory in (images, labels, masks):
+            directory.mkdir(parents=True)
+        lines = []
+        for stem in ("image0", "image1"):
+            Image.new("RGB", (32, 32), (0, 0, 0)).save(images / f"{stem}.png")
+            (labels / f"{stem}.txt").write_text("0 0.5 0.5 0.5 0.5\n", encoding="utf-8")
+            mask = Image.new("L", (32, 32), 0)
+            mask.paste(1, (10, 10, 22, 22))
+            mask.save(masks / f"{stem}.png")
+            lines.append(f"./images/{stem}.png")
+        (dataset / "train.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (dataset / "val.txt").write_text(lines[0] + "\n", encoding="utf-8")
+        path = dataset / "data.yaml"
+        path.write_text(f"path: {dataset}\ntrain: train.txt\nval: val.txt\nnames:\n  0: tobacco\n",
+                        encoding="utf-8")
+        return DatasetSpec(path, "segment")
+
+    def test_segment_training_stages_polygons(self):
+        spec = cmn.MODELS_REGESTRY["yolov8n-seg"]
+        model = self.fake_trainer()
+        model.task = "segment"
+        model.task_map = {"segment": {"trainer": object}}
+        with patch("scripts.backends.ultralytics._construct", return_value=model), \
+                patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
+            run = self.backend.train(spec, self.artifacts, self.segment_dataset(), TrainConfig(epochs=1))
+        staged = Path(model.train.call_args.kwargs["data"])
+        self.assertEqual(staged.parent.resolve(), (run.directory / "segment").resolve())
+        payload = yaml.safe_load(staged.read_text(encoding="utf-8"))
+        self.assertEqual(payload["names"], {0: "tobacco"})
+        self.assertEqual(payload["nc"], 1)
+        self.assertEqual(payload["train"], "images/train")
+        polygon = (staged.parent / "labels" / "train" / "image0.txt").read_text().split()
+        self.assertEqual(polygon[0], "0")
+        self.assertGreaterEqual(len(polygon), 7)
+        record = json.loads(run.manifest.read_text())
+        self.assertTrue(record["segment"]["derived"])
+        self.assertEqual(record["segment"]["mask_source"], "semantic_masks")
+        self.assertEqual(record["segment"]["polygons"], 3)
+        self.assertEqual(record["dataset"]["task"], "segment")
+
+    def test_segment_staging_failure_leaves_no_run_directory(self):
+        spec = cmn.MODELS_REGESTRY["yolov8n-seg"]
+        model = self.fake_trainer()
+        model.task = "segment"
+        model.task_map = {"segment": {"trainer": object}}
+        with patch("scripts.backends.ultralytics._construct", return_value=model), \
+                patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
+            with self.assertRaisesRegex(FileNotFoundError, "masks"):
+                self.backend.train(spec, self.artifacts, self.dataset(task="segment"), TrainConfig(epochs=1))
+        self.assertEqual(list(cmn.RUNS_DIR.glob("*")), [])
+        model.train.assert_not_called()
+
+    def test_segment_polygon_dataset_skips_staging(self):
+        spec = cmn.MODELS_REGESTRY["yolov8n-seg"]
+        model = self.fake_trainer()
+        model.task = "segment"
+        model.task_map = {"segment": {"trainer": object}}
+        dataset = self.dataset(label="0 0.1 0.1 0.9 0.1 0.5 0.9", task="segment")
+        with patch("scripts.backends.ultralytics._construct", return_value=model), \
+                patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
+            run = self.backend.train(spec, self.artifacts, dataset, TrainConfig(epochs=1))
+        self.assertEqual(Path(model.train.call_args.kwargs["data"]), dataset.yaml.resolve())
+        record = json.loads(run.manifest.read_text())
+        self.assertFalse(record["segment"]["derived"])
+        self.assertEqual(record["segment"]["polygons"], 1)
+
     def test_training_failure_manifest(self):
         with patch("scripts.backends.ultralytics._construct", return_value=self.fake_trainer(fail=True)), patch("scripts.backends.ultralytics._provider", return_value=SimpleNamespace(__version__="test")):
             with self.assertRaisesRegex(RuntimeError, "GPU failure"):

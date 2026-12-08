@@ -11,12 +11,19 @@
 """
 from __future__ import annotations
 
-import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
+
+from .dataset_layout import (
+    TOBACCO,
+    coco_tobacco_value,
+    mask_path,
+    resolve_entry,
+    resolve_root,
+    split_images,
+)
 
 # Каталоги масок в порядке предпочтения: так же ищет предпросмотр visual_app.
 MASK_DIRECTORIES = ("semantic_masks", "masks", "gt_masks")
@@ -24,10 +31,6 @@ MASK_DIRECTORIES = ("semantic_masks", "masks", "gt_masks")
 BACKGROUND = 0
 TARGET = 1
 IGNORE = 255
-DEFAULT_TOBACCO_VALUE = 1
-TOBACCO = "tobacco"
-CATEGORIES_FILE = Path("annotations") / "instances.json"
-IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"})
 SPLIT_KEYS = ("train", "val", "test")
 
 
@@ -62,61 +65,6 @@ class SemanticStage:
         }
 
 
-def _resolve_root(yaml_path: Path, raw: dict) -> Path:
-    value = raw.get("path")
-    if value:
-        root = Path(str(value)).expanduser()
-        return root if root.is_absolute() else (yaml_path.parent / root).resolve()
-    return yaml_path.parent
-
-
-def _resolve_entry(root: Path, value) -> str | list[str]:
-    """Путь выборки в абсолютном виде; список сохраняет структуру исходного YAML."""
-    entries = value if isinstance(value, list) else [value]
-    resolved = []
-    for entry in entries:
-        path = Path(str(entry)).expanduser()
-        resolved.append(str(path if path.is_absolute() else (root / path).resolve()))
-    return resolved if isinstance(value, list) else resolved[0]
-
-
-def _split_images(entry) -> list[Path]:
-    """Изображения выборки: каталог, файл списка или список таких путей."""
-    entries = entry if isinstance(entry, list) else [entry]
-    images: list[Path] = []
-    for item in entries:
-        path = Path(str(item))
-        if path.is_dir():
-            images.extend(sorted(p for p in path.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES))
-        elif path.is_file():
-            # Так же, как загрузчик Ultralytics: строки `./...` относятся к каталогу списка,
-            # остальные относительные строки — к текущему каталогу.
-            parent = path.parent
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                candidate = parent / line[2:] if line.startswith("./") else Path(line)
-                images.append(candidate)
-        else:
-            raise FileNotFoundError(f"Выборка не найдена: {path}")
-    # Повтор одного кадра в списке не должен удваивать маску в выборке.
-    return list(dict.fromkeys(images))
-
-
-def _mask_path(image: Path, masks_dir: str) -> Path:
-    """Маска для изображения по тому же правилу, что и загрузчик Ultralytics."""
-    text = str(image)
-    marker = f"{os.sep}images{os.sep}"
-    if marker not in text:
-        raise ValueError(
-            f"В пути изображения нет каталога images: {image}. "
-            f"Маски ищутся заменой images → {masks_dir}."
-        )
-    replaced = f"{os.sep}{masks_dir}{os.sep}".join(text.rsplit(marker, 1))
-    return Path(replaced.rsplit(".", 1)[0] + ".png")
-
-
 def _masks_directory(root: Path, requested: str | None) -> str:
     if requested:
         name = Path(str(requested)).name
@@ -129,26 +77,6 @@ def _masks_directory(root: Path, requested: str | None) -> str:
     raise FileNotFoundError(
         f"В датасете нет каталога масок ({', '.join(MASK_DIRECTORIES)}): {root}"
     )
-
-
-def _tobacco_value(root: Path) -> tuple[int, str]:
-    """Значение маски для табака из метаданных COCO, иначе — соглашение датасета."""
-    path = root / CATEGORIES_FILE
-    if path.is_file():
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise ValueError(f"Не удалось разобрать {path}: {exc}") from exc
-        categories = record.get("categories") if isinstance(record, dict) else None
-        if isinstance(categories, list):
-            for category in categories:
-                if not isinstance(category, dict):
-                    continue
-                name = str(category.get("name") or "").strip().lower()
-                if name == TOBACCO and "id" in category:
-                    return int(category["id"]), CATEGORIES_FILE.as_posix()
-            raise ValueError(f"В {path} нет категории {TOBACCO!r}")
-    return DEFAULT_TOBACCO_VALUE, "default mask convention"
 
 
 def _mask_values(paths: list[Path]) -> set[int]:
@@ -186,25 +114,25 @@ def stage_semantic_dataset(
     raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"Ожидался словарь в {yaml_path}")
-    root = _resolve_root(yaml_path, raw)
+    root = resolve_root(yaml_path, raw)
     if not root.is_dir():
         raise FileNotFoundError(f"Каталог датасета не найден: {root}")
     if "train" not in raw or "val" not in raw:
         raise ValueError("В data.yaml нужны ключи train и val")
     masks_name = _masks_directory(root, masks_dir)
 
-    split_images: dict[str, list[Path]] = {}
-    split_masks: dict[str, list[Path]] = {}
+    images_by_split: dict[str, list[Path]] = {}
+    masks_by_split: dict[str, list[Path]] = {}
     resolved_entries: dict[str, str | list[str]] = {}
     dropped: list[str] = []
     for key in SPLIT_KEYS:
         if not raw.get(key):
             continue
-        resolved = _resolve_entry(root, raw[key])
-        images = _split_images(resolved)
+        resolved = resolve_entry(root, raw[key])
+        images = split_images(resolved)
         if not images:
             raise ValueError(f"Выборка {key} пуста: {raw[key]}")
-        masks = [_mask_path(image, masks_name) for image in images]
+        masks = [mask_path(image, masks_name) for image in images]
         missing = [mask for mask in masks if not mask.is_file()]
         if missing:
             if key == "test":
@@ -216,18 +144,18 @@ def stage_semantic_dataset(
                 f"Нет масок для {len(missing)} изображений выборки {key}: {preview}. "
                 f"Маски ожидаются в {root / masks_name}."
             )
-        split_images[key] = images
-        split_masks[key] = masks
+        images_by_split[key] = images
+        masks_by_split[key] = masks
         resolved_entries[key] = resolved
 
     for required in ("train", "val"):
         if required not in resolved_entries:
             raise ValueError(f"Выборка {required} отсутствует или пуста в {yaml_path}")
 
-    tobacco_value, tobacco_source = _tobacco_value(root)
+    tobacco_value, tobacco_source = coco_tobacco_value(root)
     if tobacco_value == BACKGROUND:
         raise ValueError("Значение табака в масках не может совпадать с фоном")
-    present = _mask_values([mask for masks in split_masks.values() for mask in masks])
+    present = _mask_values([mask for masks in masks_by_split.values() for mask in masks])
     if tobacco_value not in present:
         raise ValueError(
             f"Значение табака {tobacco_value} не встречается в масках "
@@ -265,7 +193,7 @@ def stage_semantic_dataset(
         tobacco_source=tobacco_source,
         ignored_values=ignored,
         mapping=mapping,
-        mask_count=sum(len(masks) for masks in split_masks.values()),
-        splits={key: len(images) for key, images in split_images.items()},
+        mask_count=sum(len(masks) for masks in masks_by_split.values()),
+        splits={key: len(images) for key, images in images_by_split.items()},
         dropped_splits=tuple(dropped),
     )

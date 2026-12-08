@@ -106,17 +106,29 @@ class UltralyticsBackend:
         directory.mkdir(parents=True, exist_ok=False)
         # Семантическая сегментация учится по PNG-маскам, а не по YOLO-разметке:
         # производный YAML ограничивает цель табаком и переводит weed в ignore.
+        # Сегментация экземпляров получает полигоны из рамок и маски табака:
+        # Ultralytics не строит маски по рамкам и падает на пустых cls/bboxes.
         semantic = None
+        segment = None
         data_yaml = Path(dataset.yaml).resolve()
-        if spec.task == "semantic":
-            from ..semantic_dataset import stage_semantic_dataset
+        if spec.task in {"semantic", "segment"}:
+            if spec.task == "semantic":
+                from ..semantic_dataset import stage_semantic_dataset
+                stage = stage_semantic_dataset
+            else:
+                from ..seg_dataset import stage_segment_dataset
+                stage = stage_segment_dataset
             try:
-                semantic = stage_semantic_dataset(data_yaml, directory)
+                prepared = stage(data_yaml, directory)
             except Exception:
                 # Неудачная подготовка датасета — не запуск: пустой каталог не нужен.
                 shutil.rmtree(directory, ignore_errors=True)
                 raise
-            data_yaml = semantic.yaml
+            data_yaml = prepared.yaml
+            if spec.task == "semantic":
+                semantic = prepared
+            else:
+                segment = prepared
         args = dict(options, data=str(data_yaml), epochs=config.epochs,
                     imgsz=config.image_size, batch=config.batch, device=config.device, seed=config.seed,
                     project=str(cmn.RUNS_DIR.resolve()), name=run_name, exist_ok=True, save=True)
@@ -126,9 +138,11 @@ class UltralyticsBackend:
         record = {"status": "running", "initial_checkpoint_sha256": checkpoint_hash, "model": asdict(spec), "initial_checkpoint": initial.checkpoint,
                   "ultralytics_version": _provider().__version__, "requested_config": args,
                   "dataset": {"yaml": str(Path(dataset.yaml).resolve()),
-                              "task": spec.task if semantic is not None else dataset.task}}
+                              "task": spec.task if semantic is not None or segment is not None else dataset.task}}
         if semantic is not None:
             record["semantic"] = semantic.provenance()
+        if segment is not None:
+            record["segment"] = segment.provenance()
 
         def persist():
             manifest.write_text(json.dumps(_jsonable(record), indent=2) + "\n")
