@@ -59,7 +59,7 @@ pub fn warnings(items: &[String]) -> Div {
                 .items_center()
                 .gap_2()
                 .child(widgets::dot(theme::warn()))
-                .child(widgets::faint(item.clone())),
+                .child(div().flex_1().min_w_0().child(widgets::faint(item.clone()))),
         );
     }
     container

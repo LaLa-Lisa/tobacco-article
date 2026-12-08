@@ -683,6 +683,26 @@ pub fn environment_warnings(discovery: &Discovery, settings: &Settings) -> Vec<S
     if settings.epochs == 0 {
         warnings.push("Число эпох должно быть положительным".into());
     }
+    if settings.image_size % 24 != 0 {
+        let segment: Vec<&str> = discovery
+            .models
+            .iter()
+            .filter(|model| {
+                model.trainable
+                    && model.backend.as_deref() == Some("rfdetr")
+                    && model.task == "segment"
+                    && settings.selected_models.iter().any(|id| id == &model.id)
+            })
+            .map(|model| model.id.as_str())
+            .collect();
+        if !segment.is_empty() {
+            warnings.push(format!(
+                "Размер {} px не кратен 24: RF-DETR-сегментации ({}) нужны 384/576/768/960 px",
+                settings.image_size,
+                segment.join(", ")
+            ));
+        }
+    }
     warnings
 }
 
@@ -928,5 +948,37 @@ mod tests {
         assert!(script.ends_with("main.py"));
         assert!(repo_root().is_absolute());
     }
+
+    #[test]
+    fn rfdetr_segment_warns_about_image_size_divisibility() {
+        let discovery: Discovery = serde_json::from_value(json!({
+            "root": "/tmp",
+            "python": "python",
+            "dataset": "/tmp/data.yaml",
+            "models": [
+                {"id": "rf-detr-seg-s", "backend": "rfdetr", "task": "segment", "trainable": true},
+                {"id": "yolov8n", "backend": "ultralytics", "task": "detect", "trainable": true}
+            ]
+        }))
+        .expect("discovery");
+        let mut settings = Settings::default();
+        settings.selected_models = vec!["rf-detr-seg-s".into()];
+        settings.image_size = 640;
+        let warnings = environment_warnings(&discovery, &settings);
+        assert!(
+            warnings.iter().any(|warning| warning.contains("не кратен 24")),
+            "ожидалось предупреждение о размере: {warnings:?}"
+        );
+
+        settings.image_size = 384;
+        let warnings = environment_warnings(&discovery, &settings);
+        assert!(!warnings.iter().any(|warning| warning.contains("не кратен 24")));
+
+        settings.image_size = 640;
+        settings.selected_models = vec!["yolov8n".into()];
+        let warnings = environment_warnings(&discovery, &settings);
+        assert!(!warnings.iter().any(|warning| warning.contains("не кратен 24")));
+    }
+
 }
 

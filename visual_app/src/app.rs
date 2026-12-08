@@ -223,6 +223,8 @@ pub struct VisualApp {
     pub detail: Option<ModelDetail>,
     /// Страница «Графики»: таблицы, LaTeX и выгрузки PNG.
     pub charts: ChartsState,
+    /// Открыт список пресетов размера изображения на вкладке «Обучение».
+    pub image_size_menu_open: bool,
     /// Страница «Пайплайн»: выборка, параметры и панели этапов.
     pub pipeline: PipelineState,
     dataset_generation: u64,
@@ -257,6 +259,7 @@ impl VisualApp {
             browser: Browser::default(),
             detail: None,
             charts: ChartsState::default(),
+            image_size_menu_open: false,
             pipeline: PipelineState {
                 params: pipeline_params,
                 ..PipelineState::default()
@@ -2168,8 +2171,14 @@ impl VisualApp {
         self.save_settings();
     }
 
-    pub fn cycle_image_size(&mut self, cx: &mut Context<Self>) {
-        self.settings.cycle_image_size();
+    pub fn toggle_image_size_menu(&mut self, cx: &mut Context<Self>) {
+        self.image_size_menu_open = !self.image_size_menu_open;
+        cx.notify();
+    }
+
+    pub fn select_image_size(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.image_size_menu_open = false;
+        self.settings.set_image_size(size);
         self.save_settings();
         cx.notify();
     }

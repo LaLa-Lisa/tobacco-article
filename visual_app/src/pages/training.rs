@@ -5,7 +5,7 @@ use gpui::{Context, Div, ParentElement, SharedString, Styled, div, px, prelude::
 use crate::app::VisualApp;
 use crate::bridge;
 use crate::pages::{device_picker, empty_selection, job_row, queue_bar, scroll_area, warnings};
-use crate::state::{Action, Page};
+use crate::state::{Action, IMAGE_SIZE_PRESETS, Page};
 use crate::theme;
 use crate::widgets::{self, ButtonKind};
 
@@ -108,22 +108,7 @@ fn settings_bar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
             app.settings.epochs > 1,
             app.settings.epochs < 500,
         ))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(widgets::faint("Размер"))
-                .child(
-                    widgets::button(
-                        format!("{} px", app.settings.image_size),
-                        ButtonKind::Ghost,
-                        true,
-                    )
-                    .id("cycle-size")
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_image_size(cx))),
-                ),
-        )
+        .child(size_select(app, cx))
         .child(stepper(
             "Батч",
             app.settings.batch.to_string(),
@@ -149,6 +134,103 @@ fn settings_bar(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
                     )),
                 ),
         )
+}
+
+/// Выбор размера изображения из пресетов: часть из них подходит RF-DETR-сегментации.
+fn size_select(app: &VisualApp, cx: &mut Context<VisualApp>) -> Div {
+    let current = app.settings.image_size;
+    let open = app.image_size_menu_open;
+    let trigger = div()
+        .id("image-size-select")
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .w(px(112.))
+        .h(px(28.))
+        .px_2()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(if open {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .bg(theme::panel_soft())
+        .text_xs()
+        .text_color(theme::text())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::panel_hi()))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_image_size_menu(cx)))
+        .child(format!("{current} px"))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::faint())
+                .child(if open { "▴" } else { "▾" }),
+        );
+
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(widgets::faint("Размер"))
+        .child(trigger);
+    if open {
+        let mut menu = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1()
+            .w(px(248.))
+            .rounded(px(8.))
+            .bg(theme::panel_soft())
+            .border_1()
+            .border_color(theme::border());
+        for size in IMAGE_SIZE_PRESETS {
+            let active = size == current;
+            let mut option = div()
+                .id(SharedString::from(format!("image-size-{size}")))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .h(px(30.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(if active {
+                    theme::accent_soft()
+                } else {
+                    theme::panel()
+                })
+                .hover(|style| style.bg(theme::panel_hi()))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_image_size(size, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(widgets::checkbox(active))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if active {
+                                    theme::text()
+                                } else {
+                                    theme::muted()
+                                })
+                                .child(format!("{size} px")),
+                        ),
+                );
+            if size % 24 == 0 {
+                option = option.child(widgets::faint("RF-DETR seg"));
+            }
+            menu = menu.child(option);
+        }
+        block = block.child(menu);
+    }
+    block
 }
 
 #[allow(clippy::too_many_arguments)]

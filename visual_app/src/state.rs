@@ -636,6 +636,10 @@ impl Default for Settings {
     }
 }
 
+/// Пресеты размера изображения. Все кратны 32 (детекторы), а 384/576/768/960 —
+/// ещё и 24, поэтому подходят и RF-DETR-сегментации (ей нужен размер, кратный 12/24).
+pub const IMAGE_SIZE_PRESETS: [u32; 8] = [320, 384, 512, 576, 640, 768, 960, 1280];
+
 impl Settings {
     pub fn load(path: &Path) -> Self {
         // Отсутствие файла — обычный первый запуск, а вот испорченный файл
@@ -714,10 +718,8 @@ impl Settings {
         self.predict_conf = percent.clamp(1, 100);
     }
 
-    pub fn cycle_image_size(&mut self) {
-        const SIZES: [u32; 4] = [320, 640, 960, 1280];
-        let index = SIZES.iter().position(|size| *size == self.image_size).unwrap_or(1);
-        self.image_size = SIZES[(index + 1) % SIZES.len()];
+    pub fn set_image_size(&mut self, size: u32) {
+        self.image_size = size;
     }
 
     pub fn cycle_duration(&mut self) {
@@ -1023,15 +1025,16 @@ mod tests {
     }
 
     #[test]
-    fn image_size_cycles_through_presets() {
+    fn image_size_presets_cover_detectors_and_rfdetr_segmentation() {
+        assert!(IMAGE_SIZE_PRESETS.iter().all(|size| size % 32 == 0));
+        for size in [384, 576, 768, 960] {
+            assert!(IMAGE_SIZE_PRESETS.contains(&size));
+            assert_eq!(size % 24, 0);
+        }
         let mut settings = Settings::default();
         assert_eq!(settings.image_size, 640);
-        settings.cycle_image_size();
-        assert_eq!(settings.image_size, 960);
-        settings.cycle_image_size();
-        assert_eq!(settings.image_size, 1280);
-        settings.cycle_image_size();
-        assert_eq!(settings.image_size, 320);
+        settings.set_image_size(384);
+        assert_eq!(settings.image_size, 384);
     }
 
     #[test]
