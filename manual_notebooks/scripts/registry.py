@@ -82,11 +82,46 @@ for suffix, size in [("n", "Nano"), ("s", "Small"), ("m", "Medium"), ("l", "Larg
         MODELS_REGESTRY[identifier] = ModelSpec(
             identifier, "rfdetr", "segment" if segment else "detect",
             f"RFDETR{'Seg' if segment else ''}{size}", filename, FULL)
-_add("yolov5 yolov6 yolov7 damo-yolo yolov13 rt-detrv2 rt-detrv2-s d-fine deim deimv2 rt-detrv4 tia-yolov5 yoloc-tiny",
+
+# RT-DETRv2-S: официальный конфиг и веса, обучение — контролируемый COCO-пилот.
+MODELS_REGESTRY["rt-detrv2-s"] = ModelSpec(
+    "rt-detrv2-s", "rtdetrv2", "detect", "rtdetrv2_r18vd_120e_coco",
+    "rtdetrv2_r18vd_120e_coco_rerun_48.1.pth", FULL,
+    note="RT-DETRv2-S (r18vd); COCO pilot; MPS inference only",
+    config="rtdetrv2_r18vd_120e_coco.yml",
+    url="https://github.com/lyuwenyu/storage/releases/download/v0.2/"
+        "rtdetrv2_r18vd_120e_coco_rerun_48.1.pth",
+    sha256="2ace52184b620204004509b72752ac7bfe64aadaf7fc1d076b18df8ab5a5c77e")
+
+# PIDNet-S: семантика «почва/табак/сорняк»; официальные ссылки автора мертвы,
+# используется HF-зеркало, проверенное по всем 453 базовым тензорам.
+MODELS_REGESTRY["pidnet-s"] = ModelSpec(
+    "pidnet-s", "pidnet", "semantic", "pidnet-s", "LibrePIDNets-sem.pt", FULL,
+    note="PIDNet-S; 3-class soil/tobacco/weed; verified HF weight mirror",
+    config="pidnet-s.yaml",
+    url="https://huggingface.co/LibreYOLO/LibrePIDNets-sem/resolve/main/"
+        "LibrePIDNets-sem.pt",
+    sha256="7a59373a7dc1686021fdf1cca051dd24c8b7e84c7fe01db595446568e2a32350")
+
+# EfficientViT-B0: официальные веса HF; обучение — тот же семантический цикл.
+MODELS_REGESTRY["efficientvit"] = ModelSpec(
+    "efficientvit", "efficientvit", "semantic", "efficientvit-seg-b0-cityscapes",
+    "efficientvit_seg_b0_cityscapes.pt", FULL,
+    note="EfficientViT-B0; 3-class semantic; ONNX/triton shims on macOS",
+    config="efficientvit-b0-cityscapes.yaml",
+    url="https://huggingface.co/han-cai/efficientvit-seg/resolve/main/"
+        "efficientvit_seg_b0_cityscapes.pt",
+    sha256="923d6fdd5e93640cc0c2f3f213764f34e80b477cd98a6b294d870ea6df5acc50")
+
+_add("yolov5 yolov6 yolov7 damo-yolo yolov13 d-fine deim deimv2 rt-detrv4 tia-yolov5 yoloc-tiny",
      backend=None, constructor=None, operations=frozenset(),
      note="Disabled: requires an implementation outside the three planned backends")
-_add("pidnet pidnet-s efficientvit weedsense", backend=None, constructor=None,
-     task="semantic", operations=frozenset(), note="Disabled: backend outside scope")
+_add("rt-detrv2", backend=None, constructor=None, operations=frozenset(),
+     note="Disabled: family entry; use the concrete rt-detrv2-s variant")
+_add("pidnet", backend=None, constructor=None, task="semantic", operations=frozenset(),
+     note="Disabled: family entry; use the concrete pidnet-s variant")
+_add("weedsense", backend=None, constructor=None, task="semantic", operations=frozenset(),
+     note="Disabled: backend outside scope")
 _add("efficientvit-sam", backend=None, constructor=None, task="prompt_segment",
      operations=frozenset(), note="Disabled: backend outside scope")
 
@@ -102,4 +137,8 @@ def validate_registry(models, registry=None):
         spec = registry[name]
         if spec.checkpoint and (Path(spec.checkpoint).name != spec.checkpoint):
             raise ValueError(f"{name}: checkpoint must be an explicit upstream filename")
+        if spec.config and Path(spec.config).name != spec.config:
+            raise ValueError(f"{name}: config must be an explicit filename")
+        if spec.sha256 and (len(spec.sha256) != 64 or any(c not in "0123456789abcdef" for c in spec.sha256)):
+            raise ValueError(f"{name}: sha256 must be 64 lowercase hex characters")
 

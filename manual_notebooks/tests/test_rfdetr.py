@@ -67,7 +67,7 @@ class RFDETRTest(unittest.TestCase):
         provider = SimpleNamespace(RFDETR=SimpleNamespace(from_checkpoint=Mock(return_value=model)))
         # Конкретный класс нужен для checkpoint'ов без обученных аргументов.
         setattr(provider, spec.constructor, Mock(return_value=model))
-        config = SimpleNamespace(model_fields={'num_workers': None, 'run_test': None})
+        config = SimpleNamespace(model_fields={'num_workers': None, 'run_test': None, 'progress_bar': None})
         configs = SimpleNamespace(TrainConfig=config, SegmentationTrainConfig=config)
         setattr(configs, spec.constructor + 'Config', lambda: SimpleNamespace(patch_size=12 if spec.task == 'segment' else 16, num_windows=1 if spec.id == 'rf-detr-seg-n' else 2))
         self.enterContext(patch('scripts.backends.rfdetr._provider', return_value=provider))
@@ -141,12 +141,32 @@ class RFDETRTest(unittest.TestCase):
         self.assertEqual(args['num_workers'], 0)
         self.assertNotIn('plots', args)
         self.assertEqual(args['resolution'], 640)
+        # RF-DETR 1.12.1 сам полосу не включает: без неё мост не видит «Epoch N».
+        self.assertEqual(args['progress_bar'], 'tqdm')
         self.assertEqual(run.metrics['val/mAP_50_95'], 0.8)
         self.assertEqual(run.last_artifacts.checkpoint.name, 'last.ckpt')
         record = json.loads(run.manifest.read_text())
         self.assertEqual(record['status'], 'complete')
         self.assertTrue(record['initial_checkpoint_sha256'])
         self.assertEqual((cmn.TRAINED_WEIGHTS_DIR / 'rf-detr-m.pt').read_bytes(), b'trained')
+
+    def test_progress_bar_style_can_be_overridden(self):
+        dataset = self.dataset()
+        model, _ = self.provider()
+
+        def train(**args):
+            directory = Path(args['output_dir'])
+            for name in ('checkpoint_best_total.pth', 'last.ckpt'):
+                (directory / name).write_bytes(b'trained')
+            (directory / 'training_config.json').write_text('{}')
+
+        model.train.side_effect = train
+        for options, expected in (
+            ({'progress_bar': 'rich'}, 'rich'),
+            ({'progress_bar': None}, None),
+        ):
+            self.backend.train(self.spec, self.artifacts, dataset, TrainConfig(options=options))
+            self.assertEqual(model.train.call_args.kwargs['progress_bar'], expected)
 
     def test_training_failure_and_preflight(self):
         dataset = self.dataset()

@@ -125,6 +125,13 @@ class RFDETRBackend:
         args = dict(options, dataset_dir=str((directory / 'dataset').resolve()), dataset_file='yolo',
                     output_dir=str(directory.resolve()), epochs=config.epochs, batch_size=config.batch,
                     resolution=config.image_size, device=config.device, seed=config.seed)
+        # RF-DETR 1.12.1 по умолчанию выключает полосу прогресса
+        # (`TrainConfig.progress_bar = None`), поэтому в вывод не попадают
+        # строки «Epoch N … батч/всего»: мост не может показать прогресс и
+        # интерфейс остаётся на неопределённой полосе весь прогон. Стиль можно
+        # задать явно через options; иначе используется tqdm, который
+        # разбирают и ноутбук, и мост.
+        args.setdefault('progress_bar', 'tqdm')
         record = {'status': 'running', 'model': asdict(spec), 'rfdetr_version': '1.12.1',
                   'initial_checkpoint': str(initial.checkpoint.resolve()),
                   'initial_checkpoint_sha256': digest(initial.checkpoint), 'requested_config': args}

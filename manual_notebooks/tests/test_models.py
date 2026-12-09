@@ -78,7 +78,7 @@ class ModelsTest(unittest.TestCase):
             get_backend(cmn.MODELS_REGESTRY["pidnet"])
 
     def test_inspection_explains_unavailable_selection(self):
-        self.selection("yolov8", "pidnet", "efficientvit")
+        self.selection("yolov8", "weedsense", "efficientvit-sam")
         rows = weight.weight_status()
         self.assertEqual(len(rows), 3)
         self.assertTrue(all(row["status"] != "Ready" for row in rows))

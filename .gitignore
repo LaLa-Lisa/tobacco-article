@@ -18,6 +18,8 @@ experiments/reproductions/
 experiments/benchmarks/
 experiments/.matplotlib/
 experiments/.ultralytics/
+experiments/.prototypes/
+experiments/.backends/
 experiments/results/masks/*
 !experiments/results/masks/mask_config.json
 experiments/results/yolo/yolov8*/

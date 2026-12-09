@@ -32,9 +32,13 @@ if str(BRIDGE_DIR) not in sys.path:
 
 from providers import blocker as provider_blocker  # noqa: E402
 
-_VERSION_PACKAGES = ("torch", "ultralytics", "rfdetr", "mmdet", "numpy", "psutil", "Pillow")
+_VERSION_PACKAGES = ("torch", "ultralytics", "rfdetr", "mmdet", "numpy", "psutil", "Pillow",
+                     "tensorboard", "faster-coco-eval", "timm", "omegaconf", "segment-anything")
 # Последние замеры FPS, сохранённые bridge/jobs.py, показываются на вкладке «Модели».
 FPS_RESULTS = APP_DIR / "fps_results.json"
+# См. `apply_mps_allocator_tuning`: 0.8 × recommended меньше предела Metal
+# (≈ 1.0 × recommended), поэтому давление памяти включается до отказа драйвера.
+MPS_LOW_WATERMARK_RATIO = "0.8"
 
 
 def _package_versions() -> dict:
@@ -494,6 +498,32 @@ def devices() -> dict:
     return {"devices": entries, "cuda": cuda, "error": error}
 
 
+def apply_mps_allocator_tuning(payload: dict) -> str | None:
+    """Понижает low watermark MPS-аллокатора до первого тензора на `mps`.
+
+    PyTorch включает режим давления на память только после low watermark, а на
+    Apple Silicon он по умолчанию равен 1.4 × ``recommendedMaxWorkingSetSize``
+    (у 8 ГиБ M3 это 7.5 ГиБ при пределе Metal 5.3 ГиБ), поэтому аллокатор
+    успевает запросить лишнюю гигабайтную кучу и печатает «Insufficient Memory
+    … kIOGPUCommandBufferCallbackErrorOutOfMemory», а весь command buffer
+    (шаг обучения) пропускается. Значение 0.8 включает правые кучи и adaptive
+    commit до предела Metal.
+
+    Переменная читается при инициализации аллокатора, а не при импорте torch,
+    поэтому выставлять её нужно до первого касания устройства. Значение из
+    окружения не переопределяется: пользователь мог настроить его сам.
+    Возвращает применённое значение или None, если настройка не нужна.
+    """
+    config = payload.get("config") or {}
+    device = str(config.get("device") or "")
+    if not device.startswith("mps"):
+        return None
+    if os.environ.get("PYTORCH_MPS_LOW_WATERMARK_RATIO"):
+        return None
+    os.environ["PYTORCH_MPS_LOW_WATERMARK_RATIO"] = MPS_LOW_WATERMARK_RATIO
+    return MPS_LOW_WATERMARK_RATIO
+
+
 def _read_request(source: str) -> dict:
     if source == "-":
         raw = sys.stdin.read()
@@ -506,6 +536,8 @@ def _read_request(source: str) -> dict:
 
 
 def execute(payload: dict) -> int:
+    # До импорта SDK: значение читает MPS-аллокатор при первой аллокации.
+    mps_watermark = apply_mps_allocator_tuning(payload)
     import jobs
     from events import (
         EventChannel,
@@ -528,6 +560,12 @@ def execute(payload: dict) -> int:
             f"старт {payload.get('action')}:{payload.get('model_id')}, процесс {os.getpid()}",
         )
         job_log.block("запрос", json.dumps(payload, ensure_ascii=False, indent=2))
+        if mps_watermark is not None:
+            job_log.write(
+                "INFO",
+                f"MPS: low watermark {mps_watermark} × recommended — "
+                "давление памяти включается до отказа Metal",
+            )
     tap.start()
     progress = Progress(channel, on_step=(job_log.note if job_log is not None else None))
     channel.emit("ready", action=payload["action"], model_id=payload["model_id"])

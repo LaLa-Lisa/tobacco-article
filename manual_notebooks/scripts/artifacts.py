@@ -8,7 +8,11 @@ from .contracts import ModelArtifacts
 
 def resolve_artifacts(spec, value):
     artifacts = value if isinstance(value, ModelArtifacts) else ModelArtifacts(Path(value))
-    if spec.backend == 'mmdetection' and artifacts.config is None:
+    if artifacts.config is not None:
+        return artifacts
+    if spec.config:
+        return ModelArtifacts(artifacts.checkpoint, cmn.ORIGINAL_WEIGHTS_DIR / spec.config)
+    if spec.backend == 'mmdetection':
         return ModelArtifacts(artifacts.checkpoint, artifacts.checkpoint.with_suffix('.py'))
     return artifacts
 
@@ -19,7 +23,7 @@ def ready(artifacts):
 
 
 def trained_artifacts(spec):
-    if spec.backend == 'mmdetection':
+    if spec.config or spec.backend == 'mmdetection':
         pointer = cmn.TRAINED_WEIGHTS_DIR / f'{spec.id}.json'
         if not pointer.is_file():
             return None

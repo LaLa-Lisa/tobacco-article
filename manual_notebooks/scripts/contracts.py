@@ -17,9 +17,15 @@ class ModelSpec:
     checkpoint: str | None = None
     operations: frozenset[str] = frozenset()
     note: str = ""
+    # Провайдеры с парой «конфиг + веса» хранят имя файла конфига в реестре;
+    # download публикует его рядом с весами, load читает его вместе с чекпоинтом.
+    config: str | None = None
+    url: str | None = None
+    sha256: str | None = None
 
     def unavailable_reason(self, operation: str) -> str | None:
-        if self.backend not in {"ultralytics", "rfdetr", "mmdetection"}:
+        if self.backend not in {"ultralytics", "rfdetr", "mmdetection", "rtdetrv2",
+                                "pidnet", "efficientvit"}:
             return self.note or f"Backend {self.backend!r} is not implemented"
         if not self.operations and self.note:
             return self.note

@@ -1,0 +1,9 @@
+# Optional dependencies for manual_notebooks/prototypes (not the notebook pipeline).
+# The same packages serve the integrated rtdetrv2/pidnet/efficientvit backends;
+# keep the two files in sync if their requirements diverge.
+tensorboard>=2.16,<3
+faster-coco-eval>=1.6
+timm>=1.0,<2
+omegaconf>=2.3,<3
+segment-anything>=1.0
+numpy>=1.26,<2

@@ -97,7 +97,7 @@ pub enum AppEvent {
         generation: u64,
         event: BridgeEvent,
     },
-    /// График сохранён в PNG или выгрузка не удалась.
+    /// График сохранён в PNG/PGF или выгрузка не удалась.
     Figure {
         key: String,
         result: Result<PathBuf, String>,

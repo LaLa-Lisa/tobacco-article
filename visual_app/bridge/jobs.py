@@ -268,10 +268,9 @@ def _read_images(paths: list[Path]):
 def _resolve_weights(spec, progress: Progress):
     """Обученные веса приоритетнее предобученных; скачивание — последний вариант."""
     from scripts import common as cmn
-    from scripts.artifacts import trained_artifacts
+    from scripts.artifacts import ready, resolve_artifacts, trained_artifacts
     from scripts.backends import get_backend
     from scripts.contracts import ModelArtifacts
-    from scripts.artifacts import resolve_artifacts
 
     trained = trained_artifacts(spec)
     if trained is not None:
@@ -279,7 +278,9 @@ def _resolve_weights(spec, progress: Progress):
     if spec.checkpoint:
         candidate = cmn.ORIGINAL_WEIGHTS_DIR / spec.checkpoint
         if candidate.is_file() and candidate.stat().st_size:
-            return resolve_artifacts(spec, ModelArtifacts(candidate)), "pretrained"
+            artifacts = resolve_artifacts(spec, ModelArtifacts(candidate))
+            if ready(artifacts):
+                return artifacts, "pretrained"
     progress.update(
         0.05,
         stage="Weights",

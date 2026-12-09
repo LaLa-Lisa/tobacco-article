@@ -2,8 +2,9 @@
 
 Назначение: подготовить добавление новых провайдеров в `manual_notebooks/scripts/`.
 Статус на 2026-12-04: варианты MMDetection (`rtmdet`, `rtmdet-x`, `faster-rcnn`,
-`rtmdet-ins`) уже добавлены; бэкенды вне `ultralytics`/`rfdetr`/`mmdetection`
-остаются отключёнными, пока нет явной задачи на интеграцию конкретного провайдера.
+`rtmdet-ins`) уже добавлены. Обновление 2026-12-08: по явной задаче
+интегрированы `rtdetrv2`, `pidnet` и `efficientvit` — см. 0.1 и
+[backends_decision.md](backends_decision.md).
 
 Срез по состоянию репозитория на 2026-12-04. Сведения о самих моделях взяты из
 [research/sota_models/report.md](../research/sota_models/report.md) и
@@ -31,11 +32,37 @@
 download/train/predict реального SDK не запускались: имена конфигов и весов
 сверены с исходниками open-mmlab v3.3.0, логика покрыта имитациями.
 
-**Остаётся планом:** остальные 12 провайдеров (YOLOv5/v6/v7/v13, DAMO-YOLO,
-RT-DETRv2, D-FINE, DEIM/DEIMv2/RT-DETRv4, TIA-YOLOv5, YOLOC-tiny, PIDNet,
-EfficientViT, WeedSense, EfficientViT-SAM). Для них нет установленных SDK и/или
-доступных весов, а правило репозитория запрещает фиктивные реализации; порядок
-интеграции — в 4.9.
+**Остаются неинтегрированными:** YOLOv5/v6/v7/v13, DAMO-YOLO, D-FINE,
+DEIM/DEIMv2/RT-DETRv4, TIA-YOLOv5, YOLOC-tiny, PIDNet, EfficientViT,
+WeedSense, EfficientViT-SAM. Для большинства нет установленных SDK и/или
+подтверждённых весов, а правило репозитория запрещает фиктивные реализации;
+порядок интеграции — в 4.9. RT-DETRv2, PIDNet и EfficientViT проверены
+прототипами (см. 0.1) и затем интегрированы в реестр; остальные записи
+остаются отключёнными.
+
+### 0.1. Обновление 2026-12-08: решение и прототипы
+
+Проведена отдельная проверка и созданы прототипы: подробности и таблица
+решений — [backends_decision.md](backends_decision.md). Кратко:
+
+- **Нужны:** `rt-detrv2-s` (RT-DETRv2-S, r18vd) и `pidnet-s` (PIDNet-S).
+- **Резерв:** `efficientvit` (EfficientViT-B0).
+- **Отложены/исключены:** остальные записи; причины — в решении.
+- Все три прототипа реально запущены на CPU: загрузка, инференс и один шаг
+  обучения. Код — [manual_notebooks/prototypes](../manual_notebooks/prototypes/README.md),
+  результаты — `manual_notebooks/prototypes/results.json`.
+- Веса скачаны и сверены по SHA-256. Официальные ссылки автора PIDNet на
+  Google Drive мертвы (404/401); используется HF-зеркало: все 453 базовых
+  тензора и выходы побитово совпадают с копией Qualcomm AI Hub. Это остаётся
+  оговоркой для публикации.
+- **Интегрированы:** `rt-detrv2-s`, `pidnet-s` и `efficientvit` добавлены в
+  `scripts/registry.py`, фабрику и адаптеры; `download/train/predict` работают
+  через общий контур, артефакты — пара config+weights с указателем `<id>.json`.
+  Полный пилот на всём датасете пока не заменяет smoke-прогоны.
+- Полный `manual_notebooks/tests` на 2026-12-08: 160 тестов, 4 известных
+  падения среды (3 benchmark и 1 расхождение `/private/var` vs `/var` в
+  mmdetection); тесты прототипов (6) и новых бэкендов (17) проходят.
+  `visual_app/tests` — 85 тестов.
 
 ## 1. Список недостающих бэкендов
 
@@ -357,16 +384,19 @@ backend_options)` с `options_for(backend)`. Все поля, управляющ
 
 1. **Выполнено:** расширен существующий `mmdetection` (`rtmdet`, `rtmdet-x`,
    `faster-rcnn`, `rtmdet-ins`) — см. 1.6.
-2. **Следующий шаг:** один DETR-провайдер с COCO-экспортом и парой
-   config+weights (RT-DETRv2 как первый кандидат), чтобы отработать
-   multi-artifact-путь в `artifacts.py` и `weight.py`.
-3. Семантический провайдер (PIDNet или EfficientViT) — только как явный
-   контроль «культура/сорняк/почва», после решения о классах.
+2. **Выполнено:** RT-DETRv2-S (`rt-detrv2-s`, r18vd) интегрирован с
+   COCO-экспортом и парой config+weights. Официальные веса, критерий и
+   предсказание работают; см. [backends_decision.md](backends_decision.md).
+3. **Выполнено:** PIDNet-S (семантический контроль) и EfficientViT-B0
+   (резерв) интегрированы с трёхклассовым циклом. У PIDNet официальные ссылки
+   автора мертвы, используется HF-зеркало с совпадающими тензорами; провенанс
+   весов остаётся решением для публикации.
 4. YOLOv5/v6/v7 и аграрные модели — только если нужен конкретный baseline;
    у них самый высокий риск несовместимости окружений при малом приросте к уже
    реализованному Ultralytics.
-5. `damo-yolo`, `yolov13`, `weedsense`, `efficientvit-sam` — отложить до
-   подтверждения доступности кода/весов и отдельной задачи.
+5. `damo-yolo`, `yolov13`, `weedsense`, `efficientvit-sam`, `d-fine`, `deim`,
+   `deimv2`, `rt-detrv4` — отложить до подтверждения доступности кода/весов и
+   отдельной задачи.
 
 ## 5. Что проверить до включения каждой записи
 

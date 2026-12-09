@@ -15,6 +15,10 @@ _REQUIREMENTS = {
     "ultralytics": (("ultralytics", None),),
     "rfdetr": (("rfdetr", "1.12.1"),),
     "mmdetection": (("mmdet", "3.3.0"), ("mmcv", None)),
+    "rtdetrv2": (("torch", None), ("faster-coco-eval", None), ("tensorboard", None)),
+    "pidnet": (("torch", None), ("opencv-python", None)),
+    "efficientvit": (("torch", None), ("timm", None), ("omegaconf", None),
+                     ("segment-anything", None)),
 }
 # MMDetection нельзя поставить в то же окружение, что Ultralytics и RF-DETR:
 # ему нужны Python 3.11, torch 2.1 и mmcv 2.1 (manual_notebooks/README.md).

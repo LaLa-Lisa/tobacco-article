@@ -37,6 +37,18 @@ class ProviderBlockerTests(unittest.TestCase):
     def test_unknown_backend_is_not_gated(self) -> None:
         self.assertIsNone(providers.blocker(SimpleNamespace(backend=None)))
 
+    def test_new_backend_names_missing_package(self) -> None:
+        spec = SimpleNamespace(backend="rtdetrv2")
+        with mock.patch.object(
+                providers, "installed",
+                side_effect=lambda name: None if name == "tensorboard" else "1.0"):
+            reason = providers.blocker(spec)
+        self.assertIn("tensorboard", reason)
+
+    def test_installed_new_backend_is_allowed(self) -> None:
+        with mock.patch.object(providers, "installed", return_value="1.0"):
+            self.assertIsNone(providers.blocker(SimpleNamespace(backend="efficientvit")))
+
 
 class JobAvailabilityTests(unittest.TestCase):
     def test_registry_reason_wins_over_provider(self) -> None:

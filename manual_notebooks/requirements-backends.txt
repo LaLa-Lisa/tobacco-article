@@ -1,0 +1,9 @@
+# Runtime dependencies for the integrated rtdetrv2 / pidnet / efficientvit backends.
+# The provider source code is not on PyPI; scripts/backends/_vendor.py clones the
+# pinned commits into experiments/.backends (Git-ignored).
+tensorboard>=2.16,<3
+faster-coco-eval>=1.6
+timm>=1.0,<2
+omegaconf>=2.3,<3
+segment-anything>=1.0
+numpy>=1.26,<2

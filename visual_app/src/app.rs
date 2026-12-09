@@ -78,11 +78,27 @@ impl Default for ChartsLoad {
     }
 }
 
-/// Выгрузка одного графика в PNG через мост.
+/// Выгрузка одного графика в PNG или PGF.
 pub enum FigureExport {
     Pending,
     Done(PathBuf),
     Failed(String),
+}
+
+/// Карточка страницы «Графики»: у каждой свой выбор замеров и прогонов.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartCard {
+    Fps,
+    Accuracy,
+}
+
+/// Выбранные вручную замеры FPS и прогоны обучения по моделям.
+#[derive(Default)]
+pub struct ChartSelection {
+    /// Имя модели → индекс в истории замеров (0 — самый новый).
+    pub measurements: HashMap<String, usize>,
+    /// Имя модели → каталог прогона обучения.
+    pub runs: HashMap<String, String>,
 }
 
 pub struct ChartsState {
@@ -95,6 +111,11 @@ pub struct ChartsState {
     pub generation: u64,
     /// Сортировка таблицы FPS; переживает кнопку «Обновить».
     pub fps_sort: FpsSort,
+    pub fps_selection: ChartSelection,
+    pub accuracy_selection: ChartSelection,
+    /// Открыта таблица выбора замеров/прогонов под карточкой.
+    pub fps_picker_open: bool,
+    pub accuracy_picker_open: bool,
 }
 
 impl Default for ChartsState {
@@ -106,7 +127,43 @@ impl Default for ChartsState {
             figures: HashMap::new(),
             generation: 0,
             fps_sort: FpsSort::default(),
+            fps_selection: ChartSelection::default(),
+            accuracy_selection: ChartSelection::default(),
+            fps_picker_open: false,
+            accuracy_picker_open: false,
         }
+    }
+}
+
+impl ChartsState {
+    pub fn selection(&self, card: ChartCard) -> &ChartSelection {
+        match card {
+            ChartCard::Fps => &self.fps_selection,
+            ChartCard::Accuracy => &self.accuracy_selection,
+        }
+    }
+
+    pub fn selection_mut(&mut self, card: ChartCard) -> &mut ChartSelection {
+        match card {
+            ChartCard::Fps => &mut self.fps_selection,
+            ChartCard::Accuracy => &mut self.accuracy_selection,
+        }
+    }
+
+    pub fn picker_open(&self, card: ChartCard) -> bool {
+        match card {
+            ChartCard::Fps => self.fps_picker_open,
+            ChartCard::Accuracy => self.accuracy_picker_open,
+        }
+    }
+
+    pub fn toggle_picker(&mut self, card: ChartCard) -> bool {
+        let open = match card {
+            ChartCard::Fps => &mut self.fps_picker_open,
+            ChartCard::Accuracy => &mut self.accuracy_picker_open,
+        };
+        *open = !*open;
+        *open
     }
 }
 
@@ -1391,6 +1448,47 @@ impl VisualApp {
         cx.notify();
     }
 
+    /// Открывает или закрывает таблицу выбора замеров/прогонов под карточкой.
+    pub fn toggle_chart_picker(&mut self, card: ChartCard, cx: &mut Context<Self>) {
+        self.charts.toggle_picker(card);
+        cx.notify();
+    }
+
+    /// Выбирает конкретный замер FPS для модели на одной из карточек.
+    pub fn select_chart_measurement(
+        &mut self,
+        card: ChartCard,
+        model: String,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.charts
+            .selection_mut(card)
+            .measurements
+            .insert(model, index);
+        cx.notify();
+    }
+
+    /// Выбирает конкретный прогон обучения для модели на графике.
+    pub fn select_chart_run(
+        &mut self,
+        card: ChartCard,
+        model: String,
+        run: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.charts.selection_mut(card).runs.insert(model, run);
+        cx.notify();
+    }
+
+    /// Возвращает карточку к последним замерам и прогонам.
+    pub fn reset_chart_selection(&mut self, card: ChartCard, cx: &mut Context<Self>) {
+        let selection = self.charts.selection_mut(card);
+        selection.measurements.clear();
+        selection.runs.clear();
+        cx.notify();
+    }
+
     pub fn copy_latex(&mut self, key: &str, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.charts.copied = Some((key.to_string(), Instant::now()));
@@ -1451,6 +1549,50 @@ impl VisualApp {
             let key = key.clone();
             std::thread::spawn(move || {
                 let result = bridge::run_figure(&python, &spec);
+                let _ = sender.send(AppEvent::Figure { key, result });
+            });
+        })
+        .detach();
+    }
+
+    /// Открывает диалог сохранения и записывает pgfplots-блок в `.pgf`.
+    ///
+    /// Python-мост не нужен: код уже собран из тех же чисел, что LaTeX и PNG.
+    pub fn save_chart_pgf(&mut self, figure: figures::Figure, cx: &mut Context<Self>) {
+        let directory = figures::publication_dir(&bridge::repo_root());
+        let _ = std::fs::create_dir_all(&directory);
+        let key = format!("pgf:{}", figure.key);
+        let file_name = figure.pgf_file();
+        let code = figure.pgf();
+        let receiver = cx.prompt_for_new_path(&directory, Some(file_name.as_str()));
+        let sender = self.sender.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = receiver.await else {
+                return;
+            };
+            if path.is_dir() {
+                path = path.join(&file_name);
+            }
+            let has_pgf = path
+                .extension()
+                .map(|extension| extension.eq_ignore_ascii_case("pgf"))
+                .unwrap_or(false);
+            if !has_pgf {
+                path.set_extension("pgf");
+            }
+            let target = path.clone();
+            let _ = this.update(cx, |this, cx| {
+                this.charts
+                    .figures
+                    .insert(key.clone(), FigureExport::Pending);
+                cx.notify();
+            });
+            let key = key.clone();
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let result = std::fs::write(&target, code)
+                    .map(|()| target)
+                    .map_err(|error| format!("не удалось записать PGF: {error}"));
                 let _ = sender.send(AppEvent::Figure { key, result });
             });
         })
